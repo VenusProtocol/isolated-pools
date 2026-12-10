@@ -27,13 +27,11 @@ contract RewardsDistributorHarness is RewardsDistributor {
     }
 
     function supplyClockOf(address vToken) external view returns (uint256) {
-        return
-            isTimeBased ? rewardTokenSupplyStateTimeBased[vToken].timestamp : rewardTokenSupplyState[vToken].block;
+        return isTimeBased ? rewardTokenSupplyStateTimeBased[vToken].timestamp : rewardTokenSupplyState[vToken].block;
     }
 
     function borrowClockOf(address vToken) external view returns (uint256) {
-        return
-            isTimeBased ? rewardTokenBorrowStateTimeBased[vToken].timestamp : rewardTokenBorrowState[vToken].block;
+        return isTimeBased ? rewardTokenBorrowStateTimeBased[vToken].timestamp : rewardTokenBorrowState[vToken].block;
     }
 
     function supplyEndOf(address vToken) external view returns (uint256) {
