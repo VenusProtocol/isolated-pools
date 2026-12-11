@@ -1,12 +1,15 @@
 /*
- * hardhat-deploy `OptimizedTransparentUpgradeableProxy` (node_modules/hardhat-deploy/solc_0.8), the proxy in front of
- * PoolRegistry and Shortfall, through `TransparentProxyHarness`. The admin is an immutable set in the constructor,
- * also written to the EIP-1967 admin slot; there is no `changeAdmin`.
+ * hardhat-deploy `OptimizedTransparentUpgradeableProxy` (node_modules/hardhat-deploy/solc_0.8), through
+ * `TransparentProxyHarness`. It fronts SpokePoolRegistry on BNB Chain (mainnet and testnet), PoolRegistry on Base,
+ * OP, Unichain and zkSync (mainnet and testnet), and RewardsDistributor on Base Sepolia, OP Sepolia, Unichain and
+ * zkSync. The admin is an immutable set in the constructor, also written to the EIP-1967 admin slot; there is no
+ * `changeAdmin`. The BNB Chain PoolRegistry, Shortfall and RewardsDistributor proxies use the legacy proxy, covered
+ * by `LegacyTransparentProxy.spec`.
  *
  * The fallback, and a non-admin call to an admin function (which falls through to it), run the implementation's
  * code by `delegatecall` in this storage. The unresolved summary below makes that call change nothing here: no
- * implementation behind these proxies (PoolRegistry, Shortfall) writes the EIP-1967 slots. That is read from the
- * code, not proved. The same summary covers the setup call in `upgradeToAndCall`.
+ * implementation behind these proxies (SpokePoolRegistry, PoolRegistry, RewardsDistributor) writes the EIP-1967
+ * slots. That is read from the code, not proved. The same summary covers the setup call in `upgradeToAndCall`.
  * The fallback itself is left out of the parametric rules.
  */
 
