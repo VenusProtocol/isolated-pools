@@ -243,6 +243,34 @@ rule healBlockedWhenSeizePaused(env e, address u, address m) {
 
 /* ---------- liquidateAccount ---------- */
 
+/// A batch liquidation works only on an account in shortfall whose collateral is at most `minLiquidatableCollateral`
+rule liquidateAccountOnlySmallShortfallAccounts(env e, address b, ComptrollerStorage.LiquidationOrder[] orders) {
+    require assetsLength(b) <= 2 && orders.length <= 2; // loop bound
+    mathint collateralValue = totalCollateralCVL(b);
+    uint256 err; uint256 liquidity; uint256 shortfall;
+    err, liquidity, shortfall = getAccountLiquidity(b);
+    liquidateAccount(e, b, orders);
+    assert collateralValue <= to_mathint(minLiquidatableCollateral()) && shortfall > 0;
+}
+
+/// A batch liquidation works only when the collateral is worth more than the debt x incentive (lowest incentive of
+/// the account's markets)
+rule liquidateAccountOnlyWhenCollateralCovers(env e, address b, ComptrollerStorage.LiquidationOrder[] orders) {
+    require assetsLength(b) <= 2 && orders.length <= 2; // loop bound
+    mathint collateralValue = totalCollateralCVL(b);
+    mathint debt = totalDebtCVL(b);
+    mathint minIncentive = minIncentiveCVL(b);
+    liquidateAccount(e, b, orders);
+    assert debt * minIncentive < collateralValue * MANTISSA();
+}
+
+/// A batch liquidation leaves no debt in any listed market of the account's list
+rule liquidateAccountClearsDebt(env e, address b, ComptrollerStorage.LiquidationOrder[] orders) {
+    require assetsLength(b) <= 2 && orders.length <= 2; // loop bound
+    liquidateAccount(e, b, orders);
+    assert noDebtLeft(b);
+}
+
 rule liquidateAccountSatisfy(env e, address b, ComptrollerStorage.LiquidationOrder[] orders) {
     require orders.length == 2;
     liquidateAccount(e, b, orders);
@@ -274,6 +302,134 @@ rule liquidateAccountBlockedWhenPaused(env e, address b, address m, ComptrollerS
 }
 
 /* ---------- liquidation improves health ---------- */
+
+/// A normal liquidation never raises the shortfall by more than 1 (rounding) when the borrowed and the collateral
+/// market are both in the account's list, provided the collateral market's liquidation threshold x incentive is
+/// under 100%. That bound is a named assumption, not proved here: it is the risk parameter setting every listed
+/// market is expected to meet.
+/// Proved in three steps, each its own rule:
+///   1. `accountLiquidityMatchesFormula`: shortfall = max(0, D - C), D and C summed per list entry.
+///   2. `liquidationMovesOnlyRepaidAndSeized`: the liquidation lowers the borrowed debt by the repaid amount R and the
+///      collateral vTokens by the seize amount S for R, and nothing else these sums read; `seizeTokensMatchFormula`
+///      gives S.
+///   3. `liquidationShortfallStep`: with that R and S, C falls by at most D's fall + 1.
+/// The list has no duplicates (`membershipMatchesAssets`, ComptrollerPolicy.spec), so each market is one term, and
+/// D - C rises by at most 1.
+
+/// Liquidation threshold weighted collateral value of `a` in `m` at spot (`totalCollateral` term of the liquidation
+/// check, each product rounded down)
+function ltValueOf(address m, address a) returns mathint {
+    if (!marketListed(m)) {
+        return 0;
+    }
+    mathint vTokenPrice = (vRateG[m] * spotPriceG[m]) / MANTISSA();
+    mathint weighted = (marketLT(m) * vTokenPrice) / MANTISSA();
+    return (weighted * vTokensG[m][a]) / MANTISSA();
+}
+
+/// The liquidation check is the liquidation threshold weighted collateral minus the debt, both at spot, summed over
+/// the account's list
+rule accountLiquidityMatchesFormula(address a) {
+    require assetsLength(a) <= 2; // loop bound
+    uint256 len = assetsLength(a);
+    mathint c0; mathint c1; mathint d0; mathint d1;
+    if (len > 0) { c0 = ltValueOf(assetAt(a, 0), a); d0 = spotDebtOf(assetAt(a, 0), a); } else { c0 = 0; d0 = 0; }
+    if (len > 1) { c1 = ltValueOf(assetAt(a, 1), a); d1 = spotDebtOf(assetAt(a, 1), a); } else { c1 = 0; d1 = 0; }
+    mathint coll = c0 + c1;
+    mathint debt = d0 + d1;
+    uint256 err; uint256 liquidity; uint256 shortfall;
+    err, liquidity, shortfall = getAccountLiquidity(a);
+    assert coll > debt => to_mathint(liquidity) == coll - debt && shortfall == 0;
+    assert coll <= debt => liquidity == 0 && to_mathint(shortfall) == debt - coll;
+}
+
+rule accountLiquidityMatchesFormulaSatisfy(address a) {
+    require assetsLength(a) == 2;
+    uint256 err; uint256 liquidity; uint256 shortfall;
+    err, liquidity, shortfall = getAccountLiquidity(a);
+    satisfy shortfall > 0 && vTokensG[assetAt(a, 0)][a] > 0;
+}
+
+/// A normal liquidation lowers the borrower's debt in `borrowed` by the amount repaid (at most `repay`) and its
+/// vTokens in `collateral` by the seize amount for that repayment. No other balance of the borrower, exchange rate,
+/// liquidation threshold, listing, incentive or list entry changes. Prices are persistent ghosts no hook writes.
+rule liquidationMovesOnlyRepaidAndSeized(address borrowed, address collateral, address liquidator, address borrower,
+    uint256 repay, address m) {
+    uint256 len = assetsLength(borrower);
+    address a0; address a1;
+    if (len > 0) { require a0 == assetAt(borrower, 0); }
+    if (len > 1) { require a1 == assetAt(borrower, 1); }
+    uint256 borrows0 = vBorrowsG[borrowed][borrower];
+    uint256 tokens0 = vTokensG[collateral][borrower];
+    uint256 mBorrows = vBorrowsG[m][borrower];
+    uint256 mTokens = vTokensG[m][borrower];
+    uint256 rate = vRateG[m];
+    uint256 lt = marketLT(m);
+    bool listed = marketListed(m);
+    uint256 incentive = incentiveFor(collateral);
+
+    forceLiquidateCVL(borrowed, liquidator, borrower, repay, collateral, false);
+
+    mathint repaid = borrows0 - vBorrowsG[borrowed][borrower];
+    assert repaid >= 0 && repaid <= to_mathint(repay);
+    env eView;
+    require eView.msg.value == 0;
+    uint256 err; uint256 seize;
+    err, seize = liquidateCalculateSeizeTokens(eView, borrowed, collateral, assert_uint256(repaid));
+    assert tokens0 - vTokensG[collateral][borrower] == to_mathint(seize);
+    assert m != borrowed => vBorrowsG[m][borrower] == mBorrows;
+    assert m != collateral => vTokensG[m][borrower] == mTokens;
+    assert vRateG[m] == rate && marketLT(m) == lt && marketListed(m) == listed;
+    assert incentiveFor(collateral) == incentive;
+    assert assetsLength(borrower) == len;
+    assert len > 0 => assetAt(borrower, 0) == a0;
+    assert len > 1 => assetAt(borrower, 1) == a1;
+}
+
+rule liquidationMovesOnlyRepaidAndSeizedSatisfy(address borrowed, address collateral, address liquidator,
+    address borrower, uint256 repay) {
+    require borrowed != collateral;
+    uint256 borrows0 = vBorrowsG[borrowed][borrower];
+    uint256 tokens0 = vTokensG[collateral][borrower];
+    forceLiquidateCVL(borrowed, liquidator, borrower, repay, collateral, false);
+    satisfy vBorrowsG[borrowed][borrower] < borrows0 && vTokensG[collateral][borrower] < tokens0;
+}
+
+/// Pure arithmetic: repaying `repaid` of `borrows` at price `priceBorrowed` and seizing the contract's seize amount
+/// lowers the liquidation weighted collateral term (`ltValueOf`) by at most the debt term's fall (`spotDebtOf`) + 1.
+/// The step asserts are the proof: debt fall >= repaid value - 1, collateral fall <= seized weighted value + 1, and
+/// seized weighted value <= repaid value because threshold x incentive < 100%.
+/// A successful seize has a nonzero collateral price (`_safeGetUnderlyingPrice` reverts on zero) and divides by the
+/// exchange rate, and seizes at most the borrower's vTokens.
+rule liquidationShortfallStep(uint256 priceBorrowed, uint256 borrows, uint256 repaid, uint256 incentive,
+    uint256 rate, uint256 priceCollateral, uint256 lt, uint256 tokens) {
+    require repaid <= borrows;
+    require priceCollateral > 0 && rate > 0;
+    require lt * incentive < MANTISSA() * MANTISSA(); // named assumption, see above
+    mathint seized = (repaid * incentive * priceBorrowed) / (priceCollateral * rate);
+    require seized <= to_mathint(tokens);
+    mathint debtFall = (priceBorrowed * borrows) / MANTISSA() - (priceBorrowed * (borrows - repaid)) / MANTISSA();
+    mathint weighted = (lt * ((rate * priceCollateral) / MANTISSA())) / MANTISSA();
+    mathint collateralFall = (weighted * tokens) / MANTISSA() - (weighted * (tokens - seized)) / MANTISSA();
+
+    assert debtFall * MANTISSA() + MANTISSA() > priceBorrowed * repaid;
+    assert collateralFall * MANTISSA() < weighted * seized + MANTISSA();
+    assert weighted * MANTISSA() * MANTISSA() <= lt * rate * priceCollateral;
+    assert seized * priceCollateral * rate <= repaid * incentive * priceBorrowed;
+    assert weighted * seized <= priceBorrowed * repaid;
+    assert collateralFall <= debtFall + 1;
+}
+
+rule liquidationShortfallStepSatisfy(uint256 priceBorrowed, uint256 borrows, uint256 repaid, uint256 incentive,
+    uint256 rate, uint256 priceCollateral, uint256 lt, uint256 tokens) {
+    require repaid <= borrows && priceCollateral > 0 && rate > 0 && lt * incentive < MANTISSA() * MANTISSA();
+    mathint seized = (repaid * incentive * priceBorrowed) / (priceCollateral * rate);
+    require seized <= to_mathint(tokens);
+    mathint debtFall = (priceBorrowed * borrows) / MANTISSA() - (priceBorrowed * (borrows - repaid)) / MANTISSA();
+    mathint weighted = (lt * ((rate * priceCollateral) / MANTISSA())) / MANTISSA();
+    mathint collateralFall = (weighted * tokens) / MANTISSA() - (weighted * (tokens - seized)) / MANTISSA();
+    satisfy collateralFall > 0 && debtFall > collateralFall;
+}
 
 rule liquidationImprovesSatisfy(address borrowed, address collateral, address liquidator, address borrower, uint256 repay) {
     requireDistinctAssets(borrower);

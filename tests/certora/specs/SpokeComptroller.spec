@@ -222,6 +222,82 @@ rule transferToNonAllowedSupplierSatisfy(env e, address vToken, address src, add
 
 /* ---------- heal or batch liquidation ---------- */
 
+/// A small account in shortfall is served by heal when its clearable debt (each market's collateral divided by its
+/// own incentive) is at most its debt, and by `liquidateAccount` when it is above. The two conditions are disjoint,
+/// so from one state at most one of the two succeeds.
+rule healOnlyWhenCollateralShort(env e, address u) {
+    require assetsLength(u) <= 2; // loop bound
+    mathint debt = totalDebtCVL(u);
+    mathint clearable = totalClearableCVL(u);
+    healAccount(e, u);
+    assert clearable <= debt;
+}
+
+rule liquidateAccountOnlyWhenCollateralClears(env e, address u, SpokeComptrollerStorage.LiquidationOrder[] orders) {
+    require assetsLength(u) <= 2 && orders.length <= 2; // loop bound
+    mathint debt = totalDebtCVL(u);
+    mathint clearable = totalClearableCVL(u);
+    liquidateAccount(e, u, orders);
+    assert debt < clearable;
+}
+
+/// Pure arithmetic: debt below the clearable debt means debt x lowest incentive < collateral value, the
+/// `liquidateAccountOnlyWhenCollateralCovers` statement (ComptrollerLiquidation.spec) on this pool. With
+/// `liquidateAccountOnlyWhenCollateralClears` it follows for every batch liquidation.
+/// Per list entry k: `listedK` (entered and listed), collateral value `collK` (`spotCollateralOf`), incentive
+/// `incentiveK`; clearable and lowest incentive as `clearableOf` and `minIncentiveCVL` compute them.
+rule collateralCoversFromClearable(uint256 coll0, uint256 coll1, uint256 incentive0, uint256 incentive1,
+    bool listed0, bool listed1, uint256 debt) {
+    mathint clear0 = listed0 && incentive0 != 0 ? (coll0 * MANTISSA()) / incentive0 : 0;
+    mathint clear1 = listed1 && incentive1 != 0 ? (coll1 * MANTISSA()) / incentive1 : 0;
+    mathint coll = (listed0 ? coll0 : 0) + (listed1 ? coll1 : 0);
+    mathint i0 = listed0 ? incentive0 : max_uint256;
+    mathint i1 = listed1 ? incentive1 : max_uint256;
+    mathint minIncentive = i0 < i1 ? i0 : i1;
+    require to_mathint(debt) < clear0 + clear1;
+    assert debt * minIncentive < coll * MANTISSA();
+}
+
+rule collateralCoversFromClearableSatisfy(uint256 coll0, uint256 coll1, uint256 incentive0, uint256 incentive1,
+    uint256 debt) {
+    require incentive0 != incentive1 && debt > 0;
+    mathint clear0 = incentive0 != 0 ? (coll0 * MANTISSA()) / incentive0 : 0;
+    mathint clear1 = incentive1 != 0 ? (coll1 * MANTISSA()) / incentive1 : 0;
+    satisfy to_mathint(debt) < clear0 + clear1;
+}
+
+/// For a one market account, the healer gets collateral worth at most what it repaid x incentive, give or take one
+/// unit of value. `healRepaymentExact` proves the heal repays ceil(balance x clearable / debt); this rule proves that
+/// repayment is enough, with every value computed as `spotCollateralOf`, `clearableOf` and `spotDebtOf` do.
+/// The heal reverts unless debt > 0 and clearable <= debt (`healRepaymentExact`, `healOnlyWhenCollateralShort`).
+/// A nonzero vToken balance makes the heal divide by the incentive, so it is nonzero there and at least 1e18
+/// (`incentiveAtLeastOne` in ComptrollerRisk.spec).
+rule healValueBound(uint256 rate, uint256 price, uint256 tokens, uint256 balance, uint256 incentive) {
+    require tokens == 0 || to_mathint(incentive) >= MANTISSA();
+    mathint value = (((rate * price) / MANTISSA()) * tokens) / MANTISSA();
+    mathint clearable;
+    if (tokens == 0) { clearable = 0; } else { clearable = (value * MANTISSA()) / incentive; }
+    mathint debt = (price * balance) / MANTISSA();
+    require debt > 0 && clearable <= debt;
+    mathint repaid = (balance * clearable + debt - 1) / debt;
+    // Steps of the proof, each one used by the next
+    assert repaid * debt >= balance * clearable;
+    assert price * balance >= debt * MANTISSA();
+    assert price * repaid >= clearable * MANTISSA();
+    assert tokens != 0 => incentive * clearable + incentive > value * MANTISSA();
+    assert value * MANTISSA() * MANTISSA() <= incentive * (price * repaid + MANTISSA());
+}
+
+rule healValueBoundSatisfy(uint256 rate, uint256 price, uint256 tokens, uint256 balance, uint256 incentive) {
+    require to_mathint(incentive) >= MANTISSA() && tokens > 0;
+    mathint value = (((rate * price) / MANTISSA()) * tokens) / MANTISSA();
+    mathint clearable = (value * MANTISSA()) / incentive;
+    mathint debt = (price * balance) / MANTISSA();
+    require debt > 0 && clearable <= debt;
+    mathint repaid = (balance * clearable + debt - 1) / debt;
+    satisfy repaid > 0 && value * MANTISSA() * MANTISSA() > incentive * price * repaid;
+}
+
 rule healRouteSatisfy(env e, address u) {
     require assetsLength(u) == 1;
     mathint clearable = totalClearableCVL(u);
@@ -354,6 +430,34 @@ rule borrowingPowerNoBetterThanSpotSatisfy(address a) {
     uint256 err; uint256 liquidity; uint256 shortfall;
     err, liquidity, shortfall = getBorrowingPower(a);
     satisfy liquidity > 0;
+}
+
+/// Pure arithmetic, per market: with collateral factor <= liquidation threshold and bounded collateral price <= spot
+/// <= bounded debt price, the borrow check's collateral term (`cfCollateralOf`) is at most the liquidation check's
+/// (`ltCollateralOf`) and its debt term (`debtAt`) at least the liquidation check's. With
+/// `healthChecksUseTheirPrices`, summed over the list: no borrowing shortfall means collateral >= debt on the borrow
+/// check, so collateral >= debt at spot too, and no liquidation shortfall (`borrowCheckStricterTwoMarkets` in
+/// ComptrollerPolicy.spec on this pool). Same assumptions as there: `collateralFactorBounded`, and the oracle bound.
+rule borrowWeightsWithinLiquidationWeights(uint256 rate, uint256 cf, uint256 lt, uint256 boundedCollateralPrice,
+    uint256 spot, uint256 boundedDebtPrice, uint256 tokens, uint256 borrows) {
+    require cf <= lt;
+    require boundedCollateralPrice <= spot && spot <= boundedDebtPrice;
+    mathint priceLow = (rate * boundedCollateralPrice) / MANTISSA();
+    mathint priceSpot = (rate * spot) / MANTISSA();
+    mathint weightedLow = (cf * priceLow) / MANTISSA();
+    mathint weightedSpot = (lt * priceSpot) / MANTISSA();
+    assert priceLow <= priceSpot;
+    assert weightedLow <= weightedSpot;
+    assert (weightedLow * tokens) / MANTISSA() <= (weightedSpot * tokens) / MANTISSA();
+    assert (boundedDebtPrice * borrows) / MANTISSA() >= (spot * borrows) / MANTISSA();
+}
+
+rule borrowWeightsWithinLiquidationWeightsSatisfy(uint256 rate, uint256 cf, uint256 lt, uint256 boundedCollateralPrice,
+    uint256 spot, uint256 tokens) {
+    require cf < lt && boundedCollateralPrice < spot;
+    mathint weightedLow = (cf * ((rate * boundedCollateralPrice) / MANTISSA())) / MANTISSA();
+    mathint weightedSpot = (lt * ((rate * spot) / MANTISSA())) / MANTISSA();
+    satisfy (weightedLow * tokens) / MANTISSA() < (weightedSpot * tokens) / MANTISSA();
 }
 
 /// A borrow pushes the spot price and updates the protection state of every market the borrower is in

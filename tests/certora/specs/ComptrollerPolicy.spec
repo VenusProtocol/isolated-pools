@@ -272,6 +272,39 @@ rule nonMemberBalanceSatisfy(address u, address m, uint256 amount) {
     satisfy liquidity > 0;
 }
 
+/// The borrow check is at least as strict as the liquidation check: no borrowing shortfall means no liquidation
+/// shortfall. Checked in two rules, by the number of entries in the account's list.
+/// Per market: collateral factor at most the liquidation threshold (proved by `collateralFactorBounded` in
+/// ComptrollerRisk.spec), and the deviation bounded oracle never values collateral above spot or debt below spot
+/// (assumed, not proved here; spoke only, the plain pool reads spot on both checks).
+function requireBorrowWeightsSafe(address m) {
+    require marketCF(m) <= marketLT(m);
+    require boundedCollateralPriceG[m] <= spotPriceG[m] && boundedDebtPriceG[m] >= spotPriceG[m];
+}
+
+function borrowCheckImpliesLiquidationCheck(address a) returns bool {
+    uint256 err; uint256 liquidity; uint256 shortfall;
+    err, liquidity, shortfall = getBorrowingPower(a);
+    uint256 err1; uint256 liquidity1; uint256 shortfall1;
+    err1, liquidity1, shortfall1 = getAccountLiquidity(a);
+    return shortfall == 0 => shortfall1 == 0;
+}
+
+rule borrowCheckStricterAtMostOneMarket(address a) {
+    require assetsLength(a) <= 1;
+    if (assetsLength(a) == 1) {
+        requireBorrowWeightsSafe(assetAt(a, 0));
+    }
+    assert borrowCheckImpliesLiquidationCheck(a);
+}
+
+rule borrowCheckStricterTwoMarkets(address a) {
+    require assetsLength(a) == 2;
+    requireBorrowWeightsSafe(assetAt(a, 0));
+    requireBorrowWeightsSafe(assetAt(a, 1));
+    assert borrowCheckImpliesLiquidationCheck(a);
+}
+
 rule borrowCheckStricterSatisfy(address a) {
     uint256 err; uint256 liquidity; uint256 shortfall;
     err, liquidity, shortfall = getBorrowingPower(a);

@@ -222,6 +222,73 @@ rule repayMaxClearsDebtSatisfy(env e, address borrower, bool behalf) {
 
 /* ---------- exchange rate ---------- */
 
+definition isMint(method f) returns bool =
+    f.selector == sig:mint(uint256).selector || f.selector == sig:mintBehalf(address, uint256).selector;
+
+/// While vTokens exist, the vToken price never falls. `syncCash` is the one admin exception: it sets the tracked
+/// cash to the real balance. A mint is `accrueInterest` (checked here) followed by a fresh mint, which the two rules
+/// below check on their own.
+rule exchangeRateNeverFalls(env e, method f, calldataarg args) filtered {
+    f -> !f.isView && f.contract == currentContract && f.selector != sig:syncCash().selector && !isMint(f)
+} {
+    requireInvariant totalSupplyIsSumOfBalances();
+    requireInvariant cashCoversReserves();
+    requireInvariant reserveFactorAtMostOne();
+    require totalSupply() > 0;
+    mathint rate0 = rateOf();
+    f(e, args);
+    assert totalSupply() > 0 => rateOf() >= rate0;
+}
+
+rule exchangeRateNeverFallsSatisfy(env e) {
+    requireInvariant cashCoversReserves();
+    require totalSupply() > 0;
+    mathint rate0 = rateOf();
+    accrueInterest(e);
+    satisfy rateOf() > rate0;
+}
+
+/// A mint in an already accrued block never lowers the vToken price: the new vTokens are rounded down
+rule exchangeRateNeverFallsOnMint(env e, uint256 amount) {
+    requireOutsideCaller(e);
+    requireAccrued(e);
+    requireInvariant totalSupplyIsSumOfBalances();
+    requireInvariant cashCoversReserves();
+    require totalSupply() > 0;
+    mathint rate0 = rateOf();
+    mint(e, amount);
+    assert rateOf() >= rate0;
+}
+
+rule exchangeRateNeverFallsOnMintBehalf(env e, address receiver, uint256 amount) {
+    requireOutsideCaller(e);
+    requireAccrued(e);
+    requireInvariant totalSupplyIsSumOfBalances();
+    requireInvariant cashCoversReserves();
+    require totalSupply() > 0;
+    mathint rate0 = rateOf();
+    mintBehalf(e, receiver, amount);
+    assert rateOf() >= rate0;
+}
+
+rule exchangeRateRisesOnMintSatisfy(env e, uint256 amount) {
+    requireOutsideCaller(e);
+    requireAccrued(e);
+    require totalSupply() > 0;
+    mathint rate0 = rateOf();
+    mint(e, amount);
+    satisfy rateOf() > rate0;
+}
+
+rule exchangeRateRisesOnMintBehalfSatisfy(env e, address receiver, uint256 amount) {
+    requireOutsideCaller(e);
+    requireAccrued(e);
+    require totalSupply() > 0;
+    mathint rate0 = rateOf();
+    mintBehalf(e, receiver, amount);
+    satisfy rateOf() > rate0;
+}
+
 /// `redeemUnderlying` rounds the burned vTokens up: the payout is the burned vTokens at the stored rate, rounded
 /// down, and never less than the amount asked
 rule redeemUnderlyingRoundsUp(env e, uint256 amount) {
