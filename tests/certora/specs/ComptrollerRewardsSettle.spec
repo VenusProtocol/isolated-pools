@@ -104,6 +104,24 @@ persistent ghost mapping(address => address) distributorComptrollerG;
 persistent ghost mapping(address => bool) distributorTimeBasedG;
 persistent ghost mapping(address => bool) marketTimeBasedG;
 
+/// A reward contract added to a pool with at least one market points to that pool. `addRewardsDistributor` calls
+/// `initializeMarket` once per market, and that call reverts for a contract pointing to another pool (proven in
+/// RewardsDistributor.spec, `comptrollerOnlyRejectsWrongCaller`).
+rule addedDistributorPointsToPool(env e, address distributor) {
+    require allMarketsLength() >= 1;
+    // Safe: the revert proven by comptrollerOnlyRejectsWrongCaller, put into the `initializeMarket` summary
+    require distributorComptrollerG[distributor] != currentContract => rewardRevertsG[distributor];
+    addRewardsDistributor(e, distributor);
+    assert distributorComptrollerG[distributor] == currentContract;
+}
+
+rule addedDistributorPointsToPoolSatisfy(env e, address distributor) {
+    require allMarketsLength() >= 1;
+    require distributorComptrollerG[distributor] != currentContract => rewardRevertsG[distributor];
+    addRewardsDistributor(e, distributor);
+    satisfy rewardsDistributorKnown(distributor);
+}
+
 rule addDistributorSatisfy(env e, address distributor) {
     addRewardsDistributor(e, distributor);
     satisfy rewardsDistributorKnown(distributor);

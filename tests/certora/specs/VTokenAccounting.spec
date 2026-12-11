@@ -313,6 +313,28 @@ rule redeemUnderlyingRoundsUpSatisfy(env e, uint256 amount) {
     satisfy to_mathint(cash0 - internalCash()) > to_mathint(amount);
 }
 
+/// A mint that gives the minter no vTokens takes less than the price of one vToken unit: the minted vTokens are
+/// the amount taken at the stored rate, rounded down, with no minimum
+rule zeroTokenMintTakesLessThanOneVToken(env e, uint256 amount) {
+    requireOutsideCaller(e);
+    requireAccrued(e);
+    uint256 rate = exchangeRateStored();
+    uint256 tokens0 = accountTokensOf(e.msg.sender);
+    uint256 cash0 = internalCash();
+    mint(e, amount);
+    mathint taken = internalCash() - cash0;
+    assert accountTokensOf(e.msg.sender) == tokens0 => taken * 10^18 < to_mathint(rate);
+}
+
+rule zeroTokenMintTakesLessThanOneVTokenSatisfy(env e, uint256 amount) {
+    requireOutsideCaller(e);
+    requireAccrued(e);
+    uint256 tokens0 = accountTokensOf(e.msg.sender);
+    uint256 cash0 = internalCash();
+    mint(e, amount);
+    satisfy accountTokensOf(e.msg.sender) == tokens0 && internalCash() > cash0;
+}
+
 /* ---------- round trips ---------- */
 
 /// Minting and then redeeming the minted vTokens never returns more underlying than was put in
