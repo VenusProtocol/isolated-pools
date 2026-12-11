@@ -90,6 +90,14 @@ definition isInitialize(method f) returns bool = f.selector == sig:initialize(ui
 
 /* ---------- account helpers ---------- */
 
+/// The account's first two list entries are distinct, as `membershipMatchesAssets` (ComptrollerPolicy.spec) proves
+function requireDistinctAssets(address a) {
+    require assetsLength(a) <= 2;
+    if (assetsLength(a) == 2) {
+        require assetAt(a, 0) != assetAt(a, 1);
+    }
+}
+
 /// Whether `m` is one of the first two entries of `a`'s market list
 function inAssets(address a, address m) returns bool {
     uint256 len = assetsLength(a);

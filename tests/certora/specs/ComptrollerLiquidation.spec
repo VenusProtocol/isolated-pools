@@ -12,14 +12,6 @@ import "ComptrollerHelpers.spec";
  * (ComptrollerPolicy.spec) proves the list has no duplicates.
  */
 
-/// The account's first two list entries are distinct, as `membershipMatchesAssets` (ComptrollerPolicy.spec) proves
-function requireDistinctAssets(address a) {
-    require assetsLength(a) <= 2;
-    if (assetsLength(a) == 2) {
-        require assetAt(a, 0) != assetAt(a, 1);
-    }
-}
-
 /// Lowest incentive over the account's listed markets (max_uint256 if it has none)
 function minIncentiveCVL(address a) returns mathint {
     uint256 len = assetsLength(a);
@@ -48,12 +40,33 @@ function allAssetsRefreshed(address a) returns bool {
     return r0 && r1;
 }
 
+/// Whether no listed market of the account's list had its snapshot read before it was accrued, or its spot price
+/// read before its price was pushed, in this call
+function noReadBeforeRefresh(address a) returns bool {
+    uint256 len = assetsLength(a);
+    bool r0;
+    bool r1;
+    if (len > 0 && marketListed(assetAt(a, 0))) {
+        r0 = !snapshotReadBeforeAccrueG[assetAt(a, 0)] && !spotReadBeforeUpdateG[assetAt(a, 0)];
+    } else {
+        r0 = true;
+    }
+    if (len > 1 && marketListed(assetAt(a, 1))) {
+        r1 = !snapshotReadBeforeAccrueG[assetAt(a, 1)] && !spotReadBeforeUpdateG[assetAt(a, 1)];
+    } else {
+        r1 = true;
+    }
+    return r0 && r1;
+}
+
 function requireNotRefreshed(address a) {
     if (assetsLength(a) > 0) {
         require !accruedG[assetAt(a, 0)] && !priceUpdatedG[assetAt(a, 0)];
+        require !snapshotReadBeforeAccrueG[assetAt(a, 0)] && !spotReadBeforeUpdateG[assetAt(a, 0)];
     }
     if (assetsLength(a) > 1) {
         require !accruedG[assetAt(a, 1)] && !priceUpdatedG[assetAt(a, 1)];
+        require !snapshotReadBeforeAccrueG[assetAt(a, 1)] && !spotReadBeforeUpdateG[assetAt(a, 1)];
     }
 }
 
@@ -218,12 +231,14 @@ rule healClearsAccount(env e, address u) {
     assert accountCleared(u);
 }
 
-/// A heal accrues and reprices every market of the account before it decides
+/// A heal accrues and reprices every market of the account before it decides: no balance or spot price of those
+/// markets is read before its refresh
 rule healRefreshesBeforeDeciding(env e, address u) {
     require assetsLength(u) <= 2; // loop bound
     requireNotRefreshed(u);
     healAccount(e, u);
     assert allAssetsRefreshed(u);
+    assert noReadBeforeRefresh(u);
 }
 
 /// Each heal repayment rounds against the healer: it is at least the borrow's share of the debt the collateral
@@ -313,13 +328,15 @@ rule liquidateAccountSatisfy(env e, address b, ComptrollerStorage.LiquidationOrd
     satisfy orders[0].vTokenBorrowed != orders[1].vTokenBorrowed;
 }
 
-/// A batch liquidation accrues and reprices every market of the account before it decides. Spoke pool only: the
-/// plain pool takes its snapshot first and only refreshes the markets its orders touch.
+/// A batch liquidation accrues and reprices every market of the account before it decides: no balance or spot price
+/// of those markets is read before its refresh. Spoke pool only: the plain pool takes its snapshot first and only
+/// refreshes the markets its orders touch.
 rule liquidateAccountRefreshesBeforeDeciding(env e, address b, ComptrollerStorage.LiquidationOrder[] orders) {
     require assetsLength(b) <= 2 && orders.length <= 2; // loop bound
     requireNotRefreshed(b);
     liquidateAccount(e, b, orders);
     assert allAssetsRefreshed(b);
+    assert noReadBeforeRefresh(b);
 }
 rule liquidateAccountRefreshesBeforeDecidingSatisfy(env e, address b, ComptrollerStorage.LiquidationOrder[] orders) {
     require assetsLength(b) <= 2 && orders.length <= 2; // loop bound

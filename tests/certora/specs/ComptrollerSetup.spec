@@ -11,14 +11,17 @@ import "OracleSummaries.spec";
  * - Calls that change a market (`accrueInterest`, `seize`, `healBorrow`, `forceLiquidateBorrow`) apply the effect the
  *   VToken specs prove for that function, and call back into this Comptroller with the same hooks, in the same
  *   order, as `VToken.sol` does. So a pause, an allowlist or a reward update on a callback path is still checked.
+ *   A `getAccountSnapshot` read made before the market was accrued in this call is recorded.
  *   The seize amount comes from this Comptroller's own `liquidateCalculateSeizeTokens`.
  *   Each may also revert, read from `marketRevertsG`, for the failures the ghosts do not model: an underlying
  *   transfer that fails, the protocol share reserve, internal cash running short.
  *   The underlying moves the exact amount asked (standard token); other token models are covered by the VToken specs.
  * - Prime `accrueInterestAndUpdateScore` (plain pool only): may revert, read from `primeRevertsG`; changes no
  *   Comptroller storage.
- * - RewardsDistributor hooks: may revert, read from `rewardRevertsG`; each settlement is recorded so rules can check
- *   rewards were settled before a balance changed. They change no Comptroller storage.
+ * - RewardsDistributor hooks: may revert, read from `rewardRevertsG`. Index updates are recorded per distributor,
+ *   market and side; a settlement is recorded per distributor, market, account and side, only once that side's index
+ *   was updated in this call. So rules can check each distributor settled the right side before a balance changed.
+ *   `initializeMarket` records nothing. They change no Comptroller storage.
  * - Access Control Manager: `aclAllowedG[caller]`. The signature string is not modelled; each access rule calls one
  *   function, so one answer per caller is enough.
  * - Oracle: see `OracleSummaries.spec`.
@@ -93,14 +96,15 @@ methods {
     function _.accrueInterestAndUpdateScore(address user, address market) external => primeCVL(user, market) expect void;
 
     // RewardsDistributor
-    function _.updateRewardTokenSupplyIndex(address market) external => rewardIndexCVL(calledContract, market) expect void;
+    function _.updateRewardTokenSupplyIndex(address market) external =>
+        rewardSupplyIndexCVL(calledContract, market) expect void;
     function _.updateRewardTokenBorrowIndex(address market, ExponentialNoError.Exp) external =>
-        rewardIndexCVL(calledContract, market) expect void;
+        rewardBorrowIndexCVL(calledContract, market) expect void;
     function _.distributeSupplierRewardToken(address market, address account) external =>
-        rewardSettleCVL(calledContract, market, account) expect void;
+        rewardSupplySettleCVL(calledContract, market, account) expect void;
     function _.distributeBorrowerRewardToken(address market, address account, ExponentialNoError.Exp) external =>
-        rewardSettleCVL(calledContract, market, account) expect void;
-    function _.initializeMarket(address market) external => rewardIndexCVL(calledContract, market) expect void;
+        rewardBorrowSettleCVL(calledContract, market, account) expect void;
+    function _.initializeMarket(address market) external => rewardInitCVL(calledContract) expect void;
     function _.rewardToken() external => rewardTokenG[calledContract] expect address;
     function _.rewardTokenSupplySpeeds(address market) external => rewardSpeedG[calledContract][market] expect uint256;
     function _.rewardTokenBorrowSpeeds(address market) external => rewardSpeedG[calledContract][market] expect uint256;
@@ -133,10 +137,15 @@ persistent ghost mapping(address => bool) marketRevertsG;
 
 /// What the market calls did in this call: accrual, the amount a heal repaid, the vTokens seized from a borrower
 ghost mapping(address => bool) accruedG;
+/// Markets whose account snapshot was read before the market was accrued in this call. Only recorded.
+ghost mapping(address => bool) snapshotReadBeforeAccrueG;
 ghost mapping(address => mapping(address => mathint)) healRepaidG;
 ghost mapping(address => mapping(address => mathint)) seizedFromG;
 
 function snapshotCVL(address market, address account) returns (uint256, uint256, uint256, uint256) {
+    if (!accruedG[market]) {
+        snapshotReadBeforeAccrueG[market] = true;
+    }
     return (0, vTokensG[market][account], vBorrowsG[market][account], vRateG[market]);
 }
 
@@ -270,18 +279,44 @@ function primeCVL(address user, address market) {
 persistent ghost mapping(address => bool) rewardRevertsG;
 persistent ghost mapping(address => address) rewardTokenG;
 persistent ghost mapping(address => mapping(address => uint256)) rewardSpeedG;
-/// Per market and account: rewards were settled by some distributor in this call
-ghost mapping(address => mapping(address => bool)) rewardsSettledG;
+/// Per distributor and market: the supply or borrow index was updated in this call
+ghost mapping(address => mapping(address => bool)) supplyIndexedG;
+ghost mapping(address => mapping(address => bool)) borrowIndexedG;
+/// Per distributor, market and account: settled on the supply or borrow side, after that side's index update
+ghost mapping(address => mapping(address => mapping(address => bool))) supplySettledG;
+ghost mapping(address => mapping(address => mapping(address => bool))) borrowSettledG;
 
-function rewardIndexCVL(address distributor, address market) {
+function rewardRevertCVL(address distributor) {
     if (rewardRevertsG[distributor]) {
-        revert("reward index failed");
+        revert("reward call failed");
     }
 }
 
-function rewardSettleCVL(address distributor, address market, address account) {
-    if (rewardRevertsG[distributor]) {
-        revert("reward settle failed");
+function rewardSupplyIndexCVL(address distributor, address market) {
+    rewardRevertCVL(distributor);
+    supplyIndexedG[distributor][market] = true;
+}
+
+function rewardBorrowIndexCVL(address distributor, address market) {
+    rewardRevertCVL(distributor);
+    borrowIndexedG[distributor][market] = true;
+}
+
+function rewardSupplySettleCVL(address distributor, address market, address account) {
+    rewardRevertCVL(distributor);
+    if (supplyIndexedG[distributor][market]) {
+        supplySettledG[distributor][market][account] = true;
     }
-    rewardsSettledG[market][account] = true;
+}
+
+function rewardBorrowSettleCVL(address distributor, address market, address account) {
+    rewardRevertCVL(distributor);
+    if (borrowIndexedG[distributor][market]) {
+        borrowSettledG[distributor][market][account] = true;
+    }
+}
+
+/// `initializeMarket` sets a new market's indexes to their start values; it is not an update before a settlement
+function rewardInitCVL(address distributor) {
+    rewardRevertCVL(distributor);
 }

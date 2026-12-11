@@ -66,12 +66,33 @@ function allAssetsProtected(address a) returns bool {
     return r0 && r1;
 }
 
+/// Whether no listed market of the account's list had its spot price read before its price was pushed, or its
+/// bounded prices read before its protection state was updated, in this call
+function noPriceReadBeforeRefresh(address a) returns bool {
+    uint256 len = assetsLength(a);
+    bool r0;
+    bool r1;
+    if (len > 0 && marketListed(assetAt(a, 0))) {
+        r0 = !spotReadBeforeUpdateG[assetAt(a, 0)] && !boundedReadBeforeProtectionG[assetAt(a, 0)];
+    } else {
+        r0 = true;
+    }
+    if (len > 1 && marketListed(assetAt(a, 1))) {
+        r1 = !spotReadBeforeUpdateG[assetAt(a, 1)] && !boundedReadBeforeProtectionG[assetAt(a, 1)];
+    } else {
+        r1 = true;
+    }
+    return r0 && r1;
+}
+
 function requireNothingUpdated(address a) {
     if (assetsLength(a) > 0) {
         require !priceUpdatedG[assetAt(a, 0)] && !protectionUpdatedG[assetAt(a, 0)];
+        require !spotReadBeforeUpdateG[assetAt(a, 0)] && !boundedReadBeforeProtectionG[assetAt(a, 0)];
     }
     if (assetsLength(a) > 1) {
         require !priceUpdatedG[assetAt(a, 1)] && !protectionUpdatedG[assetAt(a, 1)];
+        require !spotReadBeforeUpdateG[assetAt(a, 1)] && !boundedReadBeforeProtectionG[assetAt(a, 1)];
     }
 }
 
@@ -298,6 +319,56 @@ rule healValueBoundSatisfy(uint256 rate, uint256 price, uint256 tokens, uint256 
     satisfy repaid > 0 && value * MANTISSA() * MANTISSA() > incentive * price * repaid;
 }
 
+/// Pure arithmetic, two markets each with its own incentive: the healer gets collateral worth at most what it repaid
+/// x the larger incentive, give or take one unit of value per market. Per market k: collateral value `valueK`
+/// (`spotCollateralOf`), incentive `incentiveK`, clearable `clearK` (`clearableOf`), spot price `priceK`, borrow
+/// balance `balanceK`, debt value `debtK` (`spotDebtOf`), repayment `repaidK` (`healRepaymentExact`). Same
+/// assumptions as `healValueBound`: debt > 0, clearable <= debt, and an incentive of at least 1e18 where value is held.
+rule healValueBoundTwoMarkets(uint256 value0, uint256 value1, uint256 incentive0, uint256 incentive1,
+    uint256 price0, uint256 price1, uint256 balance0, uint256 balance1) {
+    require value0 == 0 || to_mathint(incentive0) >= MANTISSA();
+    require value1 == 0 || to_mathint(incentive1) >= MANTISSA();
+    mathint clear0;
+    mathint clear1;
+    if (value0 == 0) { clear0 = 0; } else { clear0 = (value0 * MANTISSA()) / incentive0; }
+    if (value1 == 0) { clear1 = 0; } else { clear1 = (value1 * MANTISSA()) / incentive1; }
+    mathint clearable = clear0 + clear1;
+    mathint debt0 = (price0 * balance0) / MANTISSA();
+    mathint debt1 = (price1 * balance1) / MANTISSA();
+    mathint debt = debt0 + debt1;
+    require debt > 0 && clearable <= debt;
+    mathint repaid0 = (balance0 * clearable + debt - 1) / debt;
+    mathint repaid1 = (balance1 * clearable + debt - 1) / debt;
+    mathint maxIncentive = incentive0 > incentive1 ? incentive0 : incentive1;
+    // Steps of the proof, each one used by the next.
+    // Seized value is at most each incentive x its clearable, plus one unit per market.
+    assert value0 != 0 => incentive0 * clear0 + incentive0 > value0 * MANTISSA();
+    assert value1 != 0 => incentive1 * clear1 + incentive1 > value1 * MANTISSA();
+    assert (value0 + value1) * MANTISSA() <= maxIncentive * (clearable + 2);
+    // Repaid value is at least the clearable debt.
+    assert repaid0 * debt >= balance0 * clearable && repaid1 * debt >= balance1 * clearable;
+    assert price0 * balance0 >= debt0 * MANTISSA() && price1 * balance1 >= debt1 * MANTISSA();
+    assert price0 * repaid0 * debt >= debt0 * clearable * MANTISSA();
+    assert price1 * repaid1 * debt >= debt1 * clearable * MANTISSA();
+    assert (price0 * repaid0 + price1 * repaid1) * debt >= debt * clearable * MANTISSA();
+    assert price0 * repaid0 + price1 * repaid1 >= clearable * MANTISSA();
+    // Together.
+    assert (value0 + value1) * MANTISSA() * MANTISSA() <= maxIncentive * (clearable * MANTISSA() + 2 * MANTISSA());
+    assert (value0 + value1) * MANTISSA() * MANTISSA() <=
+        maxIncentive * (price0 * repaid0 + price1 * repaid1 + 2 * MANTISSA());
+}
+
+rule healValueBoundTwoMarketsSatisfy(uint256 value0, uint256 value1, uint256 incentive0, uint256 incentive1,
+    uint256 price0, uint256 price1, uint256 balance0, uint256 balance1) {
+    require to_mathint(incentive0) >= MANTISSA() && to_mathint(incentive1) >= MANTISSA() && incentive0 != incentive1;
+    mathint clearable = (value0 * MANTISSA()) / incentive0 + (value1 * MANTISSA()) / incentive1;
+    mathint debt = (price0 * balance0) / MANTISSA() + (price1 * balance1) / MANTISSA();
+    require debt > 0 && clearable <= debt;
+    mathint repaid0 = (balance0 * clearable + debt - 1) / debt;
+    mathint repaid1 = (balance1 * clearable + debt - 1) / debt;
+    satisfy value0 > 0 && value1 > 0 && repaid0 > 0 && repaid1 > 0;
+}
+
 rule healRouteSatisfy(env e, address u) {
     require assetsLength(u) == 1;
     mathint clearable = totalClearableCVL(u);
@@ -311,11 +382,11 @@ rule liquidateAccountRouteSatisfy(env e, address u, SpokeComptrollerStorage.Liqu
     satisfy true;
 }
 
-/// Each heal repayment is exactly the borrow's share of the clearable debt, rounded up once, and the rest of the
-/// borrow becomes bad debt
+/// Each heal repayment, in either market of the account's list, is exactly the borrow's share of the clearable debt,
+/// rounded up once, and the rest of the borrow becomes bad debt
 rule healRepaymentExact(env e, address u, address m) {
-    require assetsLength(u) <= 2; // loop bound
-    require assetsLength(u) >= 1 && assetAt(u, 0) == m && marketListed(m);
+    requireDistinctAssets(u);
+    require inAssets(u, m) && marketListed(m);
     mathint debt = totalDebtCVL(u);
     mathint clearable = totalClearableCVL(u);
     uint256 balance = vBorrowsG[m][u];
@@ -330,7 +401,8 @@ rule healRepaymentExact(env e, address u, address m) {
 }
 
 rule healRepaymentExactSatisfy(env e, address u, address m) {
-    require assetsLength(u) == 1 && assetAt(u, 0) == m;
+    requireDistinctAssets(u);
+    require assetsLength(u) == 2 && assetAt(u, 1) == m;
     uint256 bad0 = vBadDebtG[m];
     mathint repaid0 = healRepaidG[m][u];
     healAccount(e, u);
@@ -370,16 +442,27 @@ rule onlyHealRaisesBadDebt(env e, method f, calldataarg args, address m) filtere
 rule healthChecksUseTheirPrices(address a) {
     require assetsLength(a) <= 2; // loop bound
     uint256 len = assetsLength(a);
-    address m0 = assetAt(a, 0);
-    address m1 = assetAt(a, 1);
-    mathint cf0 = len > 0 ? cfCollateralOf(m0, a, boundedCollateralPriceG[m0]) : 0;
-    mathint cf1 = len > 1 ? cfCollateralOf(m1, a, boundedCollateralPriceG[m1]) : 0;
-    mathint bd0 = len > 0 ? debtAt(m0, a, boundedDebtPriceG[m0]) : 0;
-    mathint bd1 = len > 1 ? debtAt(m1, a, boundedDebtPriceG[m1]) : 0;
-    mathint lt0 = len > 0 ? ltCollateralOf(m0, a) : 0;
-    mathint lt1 = len > 1 ? ltCollateralOf(m1, a) : 0;
-    mathint sd0 = len > 0 ? debtAt(m0, a, spotPriceG[m0]) : 0;
-    mathint sd1 = len > 1 ? debtAt(m1, a, spotPriceG[m1]) : 0;
+    mathint cf0; mathint bd0; mathint lt0; mathint sd0;
+    mathint cf1; mathint bd1; mathint lt1; mathint sd1;
+    // Each entry is read only when the list has it: an out of range read reverts and would drop the path
+    if (len > 0) {
+        address m0 = assetAt(a, 0);
+        cf0 = cfCollateralOf(m0, a, boundedCollateralPriceG[m0]);
+        bd0 = debtAt(m0, a, boundedDebtPriceG[m0]);
+        lt0 = ltCollateralOf(m0, a);
+        sd0 = debtAt(m0, a, spotPriceG[m0]);
+    } else {
+        cf0 = 0; bd0 = 0; lt0 = 0; sd0 = 0;
+    }
+    if (len > 1) {
+        address m1 = assetAt(a, 1);
+        cf1 = cfCollateralOf(m1, a, boundedCollateralPriceG[m1]);
+        bd1 = debtAt(m1, a, boundedDebtPriceG[m1]);
+        lt1 = ltCollateralOf(m1, a);
+        sd1 = debtAt(m1, a, spotPriceG[m1]);
+    } else {
+        cf1 = 0; bd1 = 0; lt1 = 0; sd1 = 0;
+    }
 
     uint256 err; uint256 liquidity; uint256 shortfall;
     err, liquidity, shortfall = getBorrowingPower(a);
@@ -409,14 +492,25 @@ rule healthChecksUseTheirPricesSatisfy(address a) {
 rule borrowingPowerNoBetterThanSpot(address a) {
     require assetsLength(a) <= 2; // loop bound
     uint256 len = assetsLength(a);
-    address m0 = assetAt(a, 0);
-    address m1 = assetAt(a, 1);
-    require boundedCollateralPriceG[m0] <= spotPriceG[m0] && boundedDebtPriceG[m0] >= spotPriceG[m0];
-    require boundedCollateralPriceG[m1] <= spotPriceG[m1] && boundedDebtPriceG[m1] >= spotPriceG[m1];
-    mathint c0 = len > 0 ? cfCollateralOf(m0, a, spotPriceG[m0]) : 0;
-    mathint c1 = len > 1 ? cfCollateralOf(m1, a, spotPriceG[m1]) : 0;
-    mathint d0 = len > 0 ? debtAt(m0, a, spotPriceG[m0]) : 0;
-    mathint d1 = len > 1 ? debtAt(m1, a, spotPriceG[m1]) : 0;
+    mathint c0; mathint d0;
+    mathint c1; mathint d1;
+    // Each entry is read only when the list has it, as in `healthChecksUseTheirPrices`
+    if (len > 0) {
+        address m0 = assetAt(a, 0);
+        require boundedCollateralPriceG[m0] <= spotPriceG[m0] && boundedDebtPriceG[m0] >= spotPriceG[m0];
+        c0 = cfCollateralOf(m0, a, spotPriceG[m0]);
+        d0 = debtAt(m0, a, spotPriceG[m0]);
+    } else {
+        c0 = 0; d0 = 0;
+    }
+    if (len > 1) {
+        address m1 = assetAt(a, 1);
+        require boundedCollateralPriceG[m1] <= spotPriceG[m1] && boundedDebtPriceG[m1] >= spotPriceG[m1];
+        c1 = cfCollateralOf(m1, a, spotPriceG[m1]);
+        d1 = debtAt(m1, a, spotPriceG[m1]);
+    } else {
+        c1 = 0; d1 = 0;
+    }
     mathint spotLiquidity = c0 + c1 > d0 + d1 ? c0 + c1 - d0 - d1 : 0;
     uint256 err; uint256 liquidity; uint256 shortfall;
     err, liquidity, shortfall = getBorrowingPower(a);
@@ -460,13 +554,17 @@ rule borrowWeightsWithinLiquidationWeightsSatisfy(uint256 rate, uint256 cf, uint
     satisfy (weightedLow * tokens) / MANTISSA() < (weightedSpot * tokens) / MANTISSA();
 }
 
-/// A borrow pushes the spot price and updates the protection state of every market the borrower is in
+/// A borrow pushes the spot price and updates the protection state of every market the borrower is in, before it
+/// reads any spot or bounded price of those markets
 rule borrowRefreshesProtection(env e, address vToken, address borrower, uint256 amount) {
     require assetsLength(borrower) <= 1; // loop bound, room for the market the hook may enter
     requireNothingUpdated(borrower);
+    // Nothing is refreshed or read yet at the start of the call, including in the market the hook may enter
     require !priceUpdatedG[vToken] && !protectionUpdatedG[vToken];
+    require !spotReadBeforeUpdateG[vToken] && !boundedReadBeforeProtectionG[vToken];
     preBorrowHook(e, vToken, borrower, amount);
     assert allAssetsProtected(borrower);
+    assert noPriceReadBeforeRefresh(borrower);
 }
 
 rule borrowRefreshesProtectionSatisfy(env e, address vToken, address borrower, uint256 amount) {
@@ -476,18 +574,34 @@ rule borrowRefreshesProtectionSatisfy(env e, address vToken, address borrower, u
 }
 
 /// A redeem of a nonzero amount from an entered market does the same for the redeemer. Transfers run the same check.
+/// No redeem reads a spot or bounded price of the redeemer's markets before refreshing it.
 rule redeemRefreshesProtection(env e, address vToken, address redeemer, uint256 tokens) {
     require assetsLength(redeemer) <= 2; // loop bound
     requireNothingUpdated(redeemer);
     bool member = membership(vToken, redeemer);
     preRedeemHook(e, vToken, redeemer, tokens);
     assert member && tokens > 0 => allAssetsProtected(redeemer);
+    assert noPriceReadBeforeRefresh(redeemer);
 }
 
 rule redeemRefreshesProtectionSatisfy(env e, address vToken, address redeemer, uint256 tokens) {
     bool member = membership(vToken, redeemer);
     preRedeemHook(e, vToken, redeemer, tokens);
     satisfy member && tokens > 0;
+}
+
+/// The read records fire: the two liquidity views, run with nothing refreshed, record a snapshot read before accrual,
+/// a spot read before the price push and a bounded read before the protection update
+rule readBeforeRefreshRecordedSatisfy(address a) {
+    require assetsLength(a) == 1;
+    address m = assetAt(a, 0);
+    require !accruedG[m] && !priceUpdatedG[m] && !protectionUpdatedG[m];
+    require !snapshotReadBeforeAccrueG[m] && !spotReadBeforeUpdateG[m] && !boundedReadBeforeProtectionG[m];
+    uint256 err; uint256 liquidity; uint256 shortfall;
+    err, liquidity, shortfall = getAccountLiquidity(a);
+    uint256 err1; uint256 liquidity1; uint256 shortfall1;
+    err1, liquidity1, shortfall1 = getBorrowingPower(a);
+    satisfy snapshotReadBeforeAccrueG[m] && spotReadBeforeUpdateG[m] && boundedReadBeforeProtectionG[m];
 }
 
 /* ---------- direct hook calls ---------- */

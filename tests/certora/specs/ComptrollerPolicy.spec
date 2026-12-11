@@ -143,14 +143,31 @@ rule borrowWithinBorrowCapSatisfy(env e, address vToken, address borrower, uint2
 
 /* ---------- no action leaves its own account in shortfall ---------- */
 
+/// Each rule applies the action to the ghost balances, then recounts with `getBorrowingPower`. Slack of 1: the hook
+/// prices the change alone, floor(p*T) - floor(p*r), the recount floor(p*(T-r)) (debt: floor(p*(B+x)) against
+/// floor(p*B) + floor(p*x)), and only that one market's term differs, by at most 1.
+
+function borrowingShortfall(address a) returns uint256 {
+    uint256 err; uint256 liquidity; uint256 shortfall;
+    err, liquidity, shortfall = getBorrowingPower(a);
+    return shortfall;
+}
+
+/// Sets a ghost stored borrow balance, to apply a borrow before a recount
+function setVBorrows(address m, address a, uint256 amount) {
+    vBorrowsG[m][a] = amount;
+}
+
 /// An allowed borrow leaves no shortfall under the collateral factor, and only the market itself can enter a
 /// borrower into it
 rule borrowLeavesNoShortfall(env e, address vToken, address borrower, uint256 amount) {
+    requireInvariant membershipMatchesAssets(borrower);
     bool wasMember = membership(vToken, borrower);
     preBorrowHook(e, vToken, borrower, amount);
-    uint256 err; uint256 liquidity; uint256 shortfall;
-    err, liquidity, shortfall = getHypotheticalAccountLiquidity(borrower, vToken, 0, amount);
-    assert shortfall == 0;
+    // The vToken adds the amount to the stored balance with a checked add, so an overflowing borrow reverts
+    require vBorrowsG[vToken][borrower] + amount <= max_uint256;
+    setVBorrows(vToken, borrower, assert_uint256(vBorrowsG[vToken][borrower] + amount));
+    assert borrowingShortfall(borrower) <= 1;
     assert membership(vToken, borrower);
     assert !wasMember => e.msg.sender == vToken;
 }
@@ -164,11 +181,13 @@ rule borrowLeavesNoShortfallSatisfy(env e, address vToken, address borrower, uin
 /// An allowed redeem of a nonzero amount from an entered market leaves no shortfall. The spoke pool skips the check
 /// for a zero amount, which removes nothing.
 rule redeemLeavesNoShortfall(env e, address vToken, address redeemer, uint256 tokens) {
+    requireInvariant membershipMatchesAssets(redeemer);
     bool member = membership(vToken, redeemer);
     preRedeemHook(e, vToken, redeemer, tokens);
-    uint256 err; uint256 liquidity; uint256 shortfall;
-    err, liquidity, shortfall = getHypotheticalAccountLiquidity(redeemer, vToken, tokens, 0);
-    assert member && tokens > 0 => shortfall == 0;
+    // The vToken subtracts the tokens from the balance with a checked subtraction, so redeeming more reverts
+    require tokens <= vTokensG[vToken][redeemer];
+    setVTokens(vToken, redeemer, assert_uint256(vTokensG[vToken][redeemer] - tokens));
+    assert member && tokens > 0 => borrowingShortfall(redeemer) <= 1;
 }
 
 rule redeemLeavesNoShortfallSatisfy(env e, address vToken, address redeemer, uint256 tokens) {
@@ -178,11 +197,13 @@ rule redeemLeavesNoShortfallSatisfy(env e, address vToken, address redeemer, uin
 }
 
 rule transferLeavesNoShortfall(env e, address vToken, address src, address dst, uint256 tokens) {
+    requireInvariant membershipMatchesAssets(src);
     bool member = membership(vToken, src);
     preTransferHook(e, vToken, src, dst, tokens);
-    uint256 err; uint256 liquidity; uint256 shortfall;
-    err, liquidity, shortfall = getHypotheticalAccountLiquidity(src, vToken, tokens, 0);
-    assert member && tokens > 0 => shortfall == 0;
+    // The vToken subtracts the tokens from the sender with a checked subtraction, so sending more reverts
+    require tokens <= vTokensG[vToken][src];
+    setVTokens(vToken, src, assert_uint256(vTokensG[vToken][src] - tokens));
+    assert member && tokens > 0 => borrowingShortfall(src) <= 1;
 }
 
 rule transferLeavesNoShortfallSatisfy(env e, address vToken, address src, address dst, uint256 tokens) {
@@ -191,19 +212,26 @@ rule transferLeavesNoShortfallSatisfy(env e, address vToken, address src, addres
     satisfy member && tokens > 0;
 }
 
-/// Leaving a market succeeds only with no debt there, and only if giving up the whole balance leaves no shortfall
+/// Leaving a market succeeds only with no debt there, and only if giving up the whole balance leaves no shortfall.
+/// No slack: the hook subtracts exactly the term the recount drops with the market.
 rule exitLeavesNoShortfall(env e, address vToken) {
     address s = e.msg.sender;
+    requireInvariant membershipMatchesAssets(s);
     bool wasMember = membership(vToken, s);
     uint256 tokens = vTokensG[vToken][s];
     uint256 owed = vBorrowsG[vToken][s];
-    storage init = lastStorage;
     exitMarket(e, vToken);
     bool left = wasMember && !membership(vToken, s);
     assert left => owed == 0;
-    uint256 err; uint256 liquidity; uint256 shortfall;
-    err, liquidity, shortfall = getHypotheticalAccountLiquidity(s, vToken, tokens, 0) at init;
-    assert left && tokens > 0 => shortfall == 0;
+    assert left && tokens > 0 => borrowingShortfall(s) == 0;
+}
+
+rule exitLeavesNoShortfallSatisfy(env e, address vToken) {
+    address s = e.msg.sender;
+    bool wasMember = membership(vToken, s);
+    uint256 tokens = vTokensG[vToken][s];
+    exitMarket(e, vToken);
+    satisfy wasMember && !membership(vToken, s) && tokens > 0 && assetsLength(s) > 0;
 }
 
 /* ---------- another user's action ---------- */
@@ -410,16 +438,35 @@ rule verifyHooksRevertOnlyFromPrime(env e, address m, address other, address a, 
     assert lastReverted => primeFails;
 }
 
-/// Plain pool only: with no Prime set, the post action hooks never revert and never call Prime
-rule noPrimeNeverBlocks(env e, address m, address a, address b, uint256 x, uint256 y) {
+/// Plain pool only: with no Prime set, none of the seven post action hooks reverts or calls Prime
+rule noPrimeNeverBlocks(env e, address m, address other, address a, address b, uint256 x, uint256 y, uint8 which) {
     require e.msg.value == 0;
     require prime() == 0;
     require !primeUpdatedG[a][m] && !primeUpdatedG[b][m];
-    transferVerify@withrevert(e, m, a, b, x);
-    assert !lastReverted;
-    mintVerify@withrevert(e, m, a, x, y);
+    if (which == 0) {
+        mintVerify@withrevert(e, m, a, x, y);
+    } else if (which == 1) {
+        redeemVerify@withrevert(e, m, a, x, y);
+    } else if (which == 2) {
+        repayBorrowVerify@withrevert(e, m, other, a, x, y);
+    } else if (which == 3) {
+        borrowVerify@withrevert(e, m, a, x);
+    } else if (which == 4) {
+        liquidateBorrowVerify@withrevert(e, m, other, a, b, x, y);
+    } else if (which == 5) {
+        seizeVerify@withrevert(e, m, other, a, b, x);
+    } else {
+        transferVerify@withrevert(e, m, a, b, x);
+    }
     assert !lastReverted;
     assert !primeUpdatedG[a][m] && !primeUpdatedG[b][m];
+}
+
+rule noPrimeNeverBlocksSatisfy(env e, address m, address other, address a, address b, uint256 x, uint256 y) {
+    require e.msg.value == 0;
+    require prime() == 0;
+    liquidateBorrowVerify@withrevert(e, m, other, a, b, x, y);
+    satisfy !lastReverted;
 }
 
 /// Plain pool only: a set Prime can block a hook

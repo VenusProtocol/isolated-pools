@@ -6,7 +6,8 @@
  * - Reward token: a standard token in CVL. `transfer` moves `tokenBalanceG` exactly, reverts when the sender is short,
  *   and records what was sent.
  * - Comptroller: `isMarketListed` reads a ghost; `getAllMarkets` returns up to 2 markets (loop_iter 2).
- * - Access Control Manager: `aclAllowedG[caller]`.
+ * - Access Control Manager: `aclAllowedG[caller]`. The signature string is not modelled; each access rule calls one
+ *   function, so one answer per caller is enough.
  */
 
 methods {
