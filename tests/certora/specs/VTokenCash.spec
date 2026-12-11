@@ -425,3 +425,33 @@ rule repayExactSatisfy(env e, address borrower, uint256 amount, bool behalf) {
     }
     satisfy borrowBalanceStored(borrower) < debt0 && (behalf => borrower != e.msg.sender);
 }
+
+/* ---------- protocol cut of a seize ---------- */
+
+/// `seize` sends the protocol cut to the protocol share reserve: floor(rate * protocolTokens / 1e18) of underlying,
+/// where protocolTokens = floor(floor(seizeTokens * share / 1e18) * 1e18 / incentive) (VToken.sol:1294-1298). The
+/// tracked cash and the market's balance drop by the same amount. Standard token only: a fee would cut what arrives.
+rule seizeSendsProtocolCutToReserve(env e, address liquidator, address borrower, uint256 seizeTokens) {
+    address psr = protocolShareReserve();
+    // The protocol share reserve is a separate contract
+    require psr != currentContract;
+    uint256 rate = exchangeRateStored();
+    uint256 share = protocolSeizeShareMantissa();
+    uint256 incentive = incentiveG[currentContract];
+    mathint cash0 = internalCash();
+    mathint bal0 = underlyingBalance();
+    mathint psrBal0 = underlyingBalanceOf(psr);
+    seize(e, liquidator, borrower, seizeTokens);
+    mathint protocolTokens = (seizeTokens * share / 10^18) * 10^18 / incentive;
+    mathint protocolAmount = rate * protocolTokens / 10^18;
+    assert underlyingBalanceOf(psr) - psrBal0 == protocolAmount;
+    assert cash0 - internalCash() == protocolAmount && bal0 - underlyingBalance() == protocolAmount;
+}
+
+rule seizeSendsProtocolCutToReserveSatisfy(env e, address liquidator, address borrower, uint256 seizeTokens) {
+    address psr = protocolShareReserve();
+    require psr != currentContract;
+    mathint psrBal0 = underlyingBalanceOf(psr);
+    seize(e, liquidator, borrower, seizeTokens);
+    satisfy underlyingBalanceOf(psr) > psrBal0;
+}

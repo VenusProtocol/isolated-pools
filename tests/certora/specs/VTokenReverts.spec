@@ -17,6 +17,42 @@ using ERC20Standard as token;
 methods {
     function token.balanceOf(address) external returns (uint256) envfree;
     function token.allowance(address, address) external returns (uint256) envfree;
+
+    // The collateral market of a liquidation. When it is this market the calls read this market; `accrueInterest`
+    // then changes nothing and returns 0, since the liquidation accrued this market first (VToken.sol:1168).
+    // Another market may revert on `accrueInterest`, answers any value, and changes nothing here.
+    function _.accrueInterest() external => collateralAccrueCVL(calledContract) expect uint256;
+    function _.accrualBlockNumber() external => collateralAccrualBlockCVL(calledContract) expect uint256;
+    // Also reached by the market's reads of its underlying, which get the token's real balance
+    function _.balanceOf(address a) external => balanceOfCVL(calledContract, a) expect uint256;
+}
+
+persistent ghost bool collateralRevertsG;
+
+function collateralAccrueCVL(address c) returns uint256 {
+    if (c != currentContract && collateralRevertsG) {
+        revert("collateral accrual failed");
+    }
+    return 0;
+}
+
+function collateralAccrualBlockCVL(address c) returns uint256 {
+    if (c == currentContract) {
+        return accrualBlockNumber();
+    }
+    uint256 any;
+    return any;
+}
+
+function balanceOfCVL(address c, address a) returns uint256 {
+    if (c == currentContract) {
+        return accountTokensOf(a);
+    }
+    if (c == token) {
+        return token.balanceOf(a);
+    }
+    uint256 any;
+    return any;
 }
 
 definition BOUND() returns mathint = 2^128;
@@ -150,28 +186,39 @@ rule mintFailsAsDocumentedSatisfy(env e, address minter, uint256 amount, bool be
     satisfy !lastReverted && amount > 0;
 }
 
-/// `mint` succeeds outside the documented conditions
-rule mintSucceedsOtherwise(env e, uint256 amount) {
+/// Outside the documented mint failures, on a market where no amount can overflow
+function requireMintAllowed(env e, address minter, uint256 amount, bool behalf) {
     requireAccrued(e);
     requireNoMathError();
     requireOutsideCaller(e);
     address s = e.msg.sender;
+    if (!behalf) {
+        require minter == s;
+    }
     require !hookRevertsG[0] && !hookRevertsG[7] && notEntered() && e.msg.value == 0;
-    require !cannotPay(s, amount);
-    require to_mathint(amount) < BOUND() && to_mathint(accountTokensOf(s)) < BOUND();
-    mint@withrevert(e, amount);
+    require !cannotPay(s, amount) && (behalf => minter != 0);
+    require to_mathint(amount) < BOUND() && to_mathint(accountTokensOf(minter)) < BOUND();
+}
+
+/// `mint` and `mintBehalf` succeed outside the documented conditions
+rule mintSucceedsOtherwise(env e, address minter, uint256 amount, bool behalf) {
+    requireMintAllowed(e, minter, amount, behalf);
+    if (behalf) {
+        mintBehalf@withrevert(e, minter, amount);
+    } else {
+        mint@withrevert(e, amount);
+    }
     assert !lastReverted;
 }
 
-rule mintSucceedsOtherwiseSatisfy(env e, uint256 amount) {
-    requireAccrued(e);
-    requireNoMathError();
-    requireOutsideCaller(e);
-    require !hookRevertsG[0] && !hookRevertsG[7] && notEntered() && e.msg.value == 0;
-    require !cannotPay(e.msg.sender, amount);
-    require to_mathint(amount) < BOUND() && to_mathint(accountTokensOf(e.msg.sender)) < BOUND();
-    mint@withrevert(e, amount);
-    satisfy !lastReverted && amount > 0;
+rule mintSucceedsOtherwiseSatisfy(env e, address minter, uint256 amount, bool behalf) {
+    requireMintAllowed(e, minter, amount, behalf);
+    if (behalf) {
+        mintBehalf@withrevert(e, minter, amount);
+    } else {
+        mint@withrevert(e, amount);
+    }
+    satisfy !lastReverted && amount > 0 && (behalf => minter != e.msg.sender);
 }
 
 /* ---------- redeem ---------- */
@@ -195,32 +242,44 @@ rule redeemFailsAsDocumentedSatisfy(env e, uint256 tokens) {
     satisfy !lastReverted;
 }
 
-/// `redeem` succeeds outside the documented conditions
-rule redeemSucceedsOtherwise(env e, uint256 tokens) {
+/// Outside the documented redeem failures, on a market where no amount can overflow. Behalf adds the delegate check.
+function requireRedeemAllowed(env e, address redeemer, uint256 tokens, bool behalf) {
     requireAccrued(e);
     requireNoMathError();
     requireOutsideCaller(e);
     address s = e.msg.sender;
+    if (!behalf) {
+        require redeemer == s;
+    }
     uint256 rate = exchangeRateStored();
     mathint paid = rate * tokens / 10^18;
     require !hookRevertsG[1] && !hookRevertsG[8] && notEntered() && e.msg.value == 0;
-    require tokens <= accountTokensOf(s) && paid > 0 && to_mathint(internalCash()) >= totalReserves() + paid;
+    require behalf => approvedDelegateG[redeemer][s];
+    require tokens <= accountTokensOf(redeemer) && paid > 0 && to_mathint(internalCash()) >= totalReserves() + paid;
     // Backed by `totalSupplyIsSumOfBalances` (VTokenAccounting.spec): one balance is at most the supply
-    require accountTokensOf(s) <= totalSupply();
+    require accountTokensOf(redeemer) <= totalSupply();
     require to_mathint(token.balanceOf(s)) < BOUND();
-    redeem@withrevert(e, tokens);
+}
+
+/// `redeem` and `redeemBehalf` succeed outside the documented conditions
+rule redeemSucceedsOtherwise(env e, address redeemer, uint256 tokens, bool behalf) {
+    requireRedeemAllowed(e, redeemer, tokens, behalf);
+    if (behalf) {
+        redeemBehalf@withrevert(e, redeemer, tokens);
+    } else {
+        redeem@withrevert(e, tokens);
+    }
     assert !lastReverted;
 }
 
-rule redeemSucceedsOtherwiseSatisfy(env e, uint256 tokens) {
-    requireAccrued(e);
-    requireNoMathError();
-    uint256 rate = exchangeRateStored();
-    mathint paid = rate * tokens / 10^18;
-    require tokens <= accountTokensOf(e.msg.sender) && paid > 0;
-    require to_mathint(internalCash()) >= totalReserves() + paid;
-    redeem@withrevert(e, tokens);
-    satisfy !lastReverted && tokens > 0;
+rule redeemSucceedsOtherwiseSatisfy(env e, address redeemer, uint256 tokens, bool behalf) {
+    requireRedeemAllowed(e, redeemer, tokens, behalf);
+    if (behalf) {
+        redeemBehalf@withrevert(e, redeemer, tokens);
+    } else {
+        redeem@withrevert(e, tokens);
+    }
+    satisfy !lastReverted && tokens > 0 && (behalf => redeemer != e.msg.sender);
 }
 
 /// `redeemUnderlying` and its Behalf version revert when the cash above reserves is below the amount asked (the
@@ -244,6 +303,78 @@ rule redeemUnderlyingFailsOnShortCashSatisfy(env e, address redeemer, uint256 am
         redeemUnderlying@withrevert(e, amount);
     }
     satisfy !lastReverted && amount > 0;
+}
+
+/// The Comptroller redeem check also blocks `redeemBehalf`, `redeemUnderlying` and `redeemUnderlyingBehalf`
+rule redeemVariantsFailOnHook(env e, address redeemer, uint256 amount, bool behalf, bool underlying) {
+    require behalf || underlying;
+    bool rejected = hookRevertsG[1];
+    if (underlying && behalf) {
+        redeemUnderlyingBehalf@withrevert(e, redeemer, amount);
+    } else if (underlying) {
+        redeemUnderlying@withrevert(e, amount);
+    } else {
+        redeemBehalf@withrevert(e, redeemer, amount);
+    }
+    assert rejected => lastReverted;
+}
+
+rule redeemVariantsFailOnHookSatisfy(env e, address redeemer, uint256 amount, bool behalf, bool underlying) {
+    require behalf || underlying;
+    requireAccrued(e);
+    if (underlying && behalf) {
+        redeemUnderlyingBehalf@withrevert(e, redeemer, amount);
+    } else if (underlying) {
+        redeemUnderlying@withrevert(e, amount);
+    } else {
+        redeemBehalf@withrevert(e, redeemer, amount);
+    }
+    satisfy !lastReverted && amount > 0;
+}
+
+/// Outside the documented failures of `redeemUnderlying`, on a market where no amount can overflow. The vTokens
+/// burned are `amount * 1e18 / rate` rounded up, and the payout is `rate * burned / 1e18` (VToken.sol:992-999).
+function requireRedeemUnderlyingAllowed(env e, address redeemer, uint256 amount, bool behalf) {
+    requireAccrued(e);
+    requireNoMathError();
+    requireOutsideCaller(e);
+    address s = e.msg.sender;
+    if (!behalf) {
+        require redeemer == s;
+    }
+    uint256 rate = exchangeRateStored();
+    mathint floorTokens = amount * 10^18 / rate;
+    mathint back = floorTokens * rate / 10^18;
+    mathint burned = (back != 0 && back != to_mathint(amount)) ? floorTokens + 1 : floorTokens;
+    mathint paid = rate * burned / 10^18;
+    require !hookRevertsG[1] && !hookRevertsG[8] && notEntered() && e.msg.value == 0;
+    require behalf => approvedDelegateG[redeemer][s];
+    require burned <= to_mathint(accountTokensOf(redeemer)) && paid > 0;
+    require to_mathint(internalCash()) >= totalReserves() + paid;
+    // Backed by `totalSupplyIsSumOfBalances` (VTokenAccounting.spec): one balance is at most the supply
+    require accountTokensOf(redeemer) <= totalSupply();
+    require to_mathint(amount) < BOUND() && to_mathint(token.balanceOf(s)) < BOUND();
+}
+
+/// `redeemUnderlying` and `redeemUnderlyingBehalf` succeed outside the documented conditions
+rule redeemUnderlyingSucceedsOtherwise(env e, address redeemer, uint256 amount, bool behalf) {
+    requireRedeemUnderlyingAllowed(e, redeemer, amount, behalf);
+    if (behalf) {
+        redeemUnderlyingBehalf@withrevert(e, redeemer, amount);
+    } else {
+        redeemUnderlying@withrevert(e, amount);
+    }
+    assert !lastReverted;
+}
+
+rule redeemUnderlyingSucceedsOtherwiseSatisfy(env e, address redeemer, uint256 amount, bool behalf) {
+    requireRedeemUnderlyingAllowed(e, redeemer, amount, behalf);
+    if (behalf) {
+        redeemUnderlyingBehalf@withrevert(e, redeemer, amount);
+    } else {
+        redeemUnderlying@withrevert(e, amount);
+    }
+    satisfy !lastReverted && amount > 0 && (behalf => redeemer != e.msg.sender);
 }
 
 /* ---------- borrow ---------- */
@@ -272,27 +403,44 @@ rule borrowFailsAsDocumentedSatisfy(env e, address borrower, uint256 amount, boo
     satisfy !lastReverted && amount > 0;
 }
 
-/// `borrow` succeeds outside the documented conditions
-rule borrowSucceedsOtherwise(env e, uint256 amount) {
+/// Outside the documented borrow failures, on a market where no amount can overflow. `borrowBehalf` takes no
+/// guard and adds the delegate check.
+function requireBorrowAllowed(env e, address borrower, uint256 amount, bool behalf) {
     requireAccrued(e);
     requireNoMathError();
     requireOutsideCaller(e);
     address s = e.msg.sender;
-    require !hookRevertsG[2] && !hookRevertsG[9] && notEntered() && e.msg.value == 0;
+    if (!behalf) {
+        require borrower == s;
+    }
+    require !hookRevertsG[2] && !hookRevertsG[9] && e.msg.value == 0;
+    require (!behalf => notEntered()) && (behalf => approvedDelegateG[borrower][s]);
     require to_mathint(internalCash()) >= totalReserves() + amount;
     // Backed by `interestIndexValid` and `requireInitialized` (VTokenAccounting.spec)
-    require borrowPrincipalOf(s) != 0 => borrowInterestIndexOf(s) != 0 && borrowInterestIndexOf(s) <= borrowIndex();
-    require to_mathint(borrowPrincipalOf(s)) < BOUND() && to_mathint(token.balanceOf(s)) < BOUND();
-    borrow@withrevert(e, amount);
+    require borrowPrincipalOf(borrower) != 0 =>
+        borrowInterestIndexOf(borrower) != 0 && borrowInterestIndexOf(borrower) <= borrowIndex();
+    require to_mathint(borrowPrincipalOf(borrower)) < BOUND() && to_mathint(token.balanceOf(s)) < BOUND();
+}
+
+/// `borrow` and `borrowBehalf` succeed outside the documented conditions
+rule borrowSucceedsOtherwise(env e, address borrower, uint256 amount, bool behalf) {
+    requireBorrowAllowed(e, borrower, amount, behalf);
+    if (behalf) {
+        borrowBehalf@withrevert(e, borrower, amount);
+    } else {
+        borrow@withrevert(e, amount);
+    }
     assert !lastReverted;
 }
 
-rule borrowSucceedsOtherwiseSatisfy(env e, uint256 amount) {
-    requireAccrued(e);
-    requireNoMathError();
-    require to_mathint(internalCash()) >= totalReserves() + amount;
-    borrow@withrevert(e, amount);
-    satisfy !lastReverted && amount > 0;
+rule borrowSucceedsOtherwiseSatisfy(env e, address borrower, uint256 amount, bool behalf) {
+    requireBorrowAllowed(e, borrower, amount, behalf);
+    if (behalf) {
+        borrowBehalf@withrevert(e, borrower, amount);
+    } else {
+        borrow@withrevert(e, amount);
+    }
+    satisfy !lastReverted && amount > 0 && (behalf => borrower != e.msg.sender);
 }
 
 /* ---------- repay ---------- */
@@ -327,6 +475,49 @@ rule repayFailsAsDocumentedSatisfy(env e, address borrower, uint256 amount, bool
         repayBorrow@withrevert(e, amount);
     }
     satisfy !lastReverted && amount > 0;
+}
+
+/// Outside the documented repay failures, on a market where no amount can overflow
+function requireRepayAllowed(env e, address borrower, uint256 amount, bool behalf) {
+    requireAccrued(e);
+    requireNoMathError();
+    requireOutsideCaller(e);
+    address s = e.msg.sender;
+    if (!behalf) {
+        require borrower == s;
+    }
+    require !hookRevertsG[3] && !hookRevertsG[10] && notEntered() && e.msg.value == 0;
+    // Backed by `interestIndexValid` and `requireInitialized` (VTokenAccounting.spec)
+    require borrowPrincipalOf(borrower) != 0 =>
+        borrowInterestIndexOf(borrower) != 0 && borrowInterestIndexOf(borrower) <= borrowIndex();
+    require to_mathint(borrowPrincipalOf(borrower)) < BOUND();
+    uint256 debt = borrowBalanceStored(borrower);
+    // Real-world bound: one account's debt is part of the market's total borrows
+    require debt <= totalBorrows();
+    mathint due = amount < debt ? amount : debt;
+    require !cannotPay(s, due);
+}
+
+/// `repayBorrow` and `repayBorrowBehalf` succeed outside the documented conditions
+rule repaySucceedsOtherwise(env e, address borrower, uint256 amount, bool behalf) {
+    requireRepayAllowed(e, borrower, amount, behalf);
+    if (behalf) {
+        repayBorrowBehalf@withrevert(e, borrower, amount);
+    } else {
+        repayBorrow@withrevert(e, amount);
+    }
+    assert !lastReverted;
+}
+
+rule repaySucceedsOtherwiseSatisfy(env e, address borrower, uint256 amount, bool behalf) {
+    requireRepayAllowed(e, borrower, amount, behalf);
+    uint256 debt = borrowBalanceStored(borrower);
+    if (behalf) {
+        repayBorrowBehalf@withrevert(e, borrower, amount);
+    } else {
+        repayBorrow@withrevert(e, amount);
+    }
+    satisfy !lastReverted && debt > 0 && amount > 0 && (behalf => borrower != e.msg.sender);
 }
 
 /* ---------- liquidation ---------- */
@@ -451,6 +642,27 @@ rule addReservesFailsAsDocumentedSatisfy(env e, uint256 amount) {
     satisfy !lastReverted && amount > 0;
 }
 
+/// `addReserves` succeeds outside the documented conditions, on a market where no amount can overflow
+rule addReservesSucceedsOtherwise(env e, uint256 amount) {
+    requireAccrued(e);
+    requireNoMathError();
+    requireOutsideCaller(e);
+    require notEntered() && e.msg.value == 0 && !cannotPay(e.msg.sender, amount);
+    require to_mathint(amount) < BOUND();
+    addReserves@withrevert(e, amount);
+    assert !lastReverted;
+}
+
+rule addReservesSucceedsOtherwiseSatisfy(env e, uint256 amount) {
+    requireAccrued(e);
+    requireNoMathError();
+    requireOutsideCaller(e);
+    require notEntered() && e.msg.value == 0 && !cannotPay(e.msg.sender, amount);
+    require to_mathint(amount) < BOUND();
+    addReserves@withrevert(e, amount);
+    satisfy !lastReverted && amount > 0;
+}
+
 /// `reduceReserves`, when this block's accrual did not already send the reserves, reverts for an amount above the
 /// reserves or above the cash
 rule reduceReservesFailsAsDocumented(env e, uint256 amount) {
@@ -468,6 +680,31 @@ rule reduceReservesFailsAsDocumentedSatisfy(env e, uint256 amount) {
     satisfy !lastReverted && amount > 0;
 }
 
+/// Outside the documented `reduceReserves` failures: the guard, sent value, and (when this block's accrual did not
+/// already send the reserves) an amount above the reserves or the cash
+function requireReduceReservesAllowed(env e, uint256 amount) {
+    requireAccrued(e);
+    requireNoMathError();
+    require notEntered() && e.msg.value == 0;
+    require reduceReservesBlockNumber() == e.block.number || amount == 0 ||
+        (amount <= totalReserves() && amount <= internalCash());
+    require to_mathint(token.balanceOf(protocolShareReserve())) < BOUND();
+}
+
+/// `reduceReserves` succeeds outside the documented conditions
+rule reduceReservesSucceedsOtherwise(env e, uint256 amount) {
+    requireReduceReservesAllowed(e, amount);
+    reduceReserves@withrevert(e, amount);
+    assert !lastReverted;
+}
+
+rule reduceReservesSucceedsOtherwiseSatisfy(env e, uint256 amount) {
+    requireReduceReservesAllowed(e, amount);
+    bool sends = reduceReservesBlockNumber() != e.block.number;
+    reduceReserves@withrevert(e, amount);
+    satisfy !lastReverted && amount > 0 && sends;
+}
+
 /// `healBorrow` reverts when the amount received is more than the account's debt
 rule healFailsOnOverRepay(env e, address payer, address borrower, uint256 amount) {
     requireOutsideCaller(e);
@@ -483,6 +720,38 @@ rule healFailsOnOverRepaySatisfy(env e, address payer, address borrower, uint256
     satisfy !lastReverted && amount > 0;
 }
 
+/// Outside the documented `healBorrow` failures: the guard, sent value, a caller other than the Comptroller, and for
+/// a nonzero amount the Comptroller repay check and a payer who cannot cover it. No value can overflow.
+function requireHealAllowed(env e, address payer, address borrower, uint256 amount) {
+    require notEntered() && e.msg.value == 0 && e.msg.sender == comptroller();
+    require amount != 0 => !hookRevertsG[3] && !cannotPay(payer, amount);
+    require to_mathint(totalBorrows()) < BOUND() && to_mathint(badDebt()) < BOUND();
+    require to_mathint(internalCash()) < BOUND() && to_mathint(underlyingBalance()) < BOUND();
+    require to_mathint(borrowIndex()) < BOUND();
+    // Backed by `interestIndexValid` and `requireInitialized` (VTokenAccounting.spec)
+    require borrowPrincipalOf(borrower) != 0 =>
+        borrowInterestIndexOf(borrower) != 0 && borrowInterestIndexOf(borrower) <= borrowIndex();
+    require to_mathint(borrowPrincipalOf(borrower)) < BOUND();
+    uint256 debt = borrowBalanceStored(borrower);
+    // Real-world bound: one account's debt is part of the market's total borrows
+    require debt <= totalBorrows();
+    require amount <= debt;
+}
+
+/// `healBorrow` succeeds outside the documented conditions
+rule healBorrowSucceedsOtherwise(env e, address payer, address borrower, uint256 amount) {
+    requireHealAllowed(e, payer, borrower, amount);
+    healBorrow@withrevert(e, payer, borrower, amount);
+    assert !lastReverted;
+}
+
+rule healBorrowSucceedsOtherwiseSatisfy(env e, address payer, address borrower, uint256 amount) {
+    requireHealAllowed(e, payer, borrower, amount);
+    uint256 debt = borrowBalanceStored(borrower);
+    healBorrow@withrevert(e, payer, borrower, amount);
+    satisfy !lastReverted && amount > 0 && to_mathint(debt) > to_mathint(amount);
+}
+
 /// `badDebtRecovered` reverts for more than the bad debt
 rule badDebtRecoveredFailsAsDocumented(env e, uint256 amount) {
     bool documented = amount > badDebt();
@@ -491,6 +760,21 @@ rule badDebtRecoveredFailsAsDocumented(env e, uint256 amount) {
 }
 
 rule badDebtRecoveredFailsAsDocumentedSatisfy(env e, uint256 amount) {
+    badDebtRecovered@withrevert(e, amount);
+    satisfy !lastReverted && amount > 0;
+}
+
+/// `badDebtRecovered` succeeds for the Shortfall contract, no value sent, and at most the bad debt
+rule badDebtRecoveredSucceedsOtherwise(env e, uint256 amount) {
+    require e.msg.value == 0 && e.msg.sender == shortfall() && amount <= badDebt();
+    require to_mathint(internalCash()) < BOUND() && to_mathint(badDebt()) < BOUND();
+    badDebtRecovered@withrevert(e, amount);
+    assert !lastReverted;
+}
+
+rule badDebtRecoveredSucceedsOtherwiseSatisfy(env e, uint256 amount) {
+    require e.msg.value == 0 && e.msg.sender == shortfall() && amount <= badDebt();
+    require to_mathint(internalCash()) < BOUND() && to_mathint(badDebt()) < BOUND();
     badDebtRecovered@withrevert(e, amount);
     satisfy !lastReverted && amount > 0;
 }

@@ -289,28 +289,50 @@ rule exchangeRateRisesOnMintBehalfSatisfy(env e, address receiver, uint256 amoun
     satisfy rateOf() > rate0;
 }
 
-/// `redeemUnderlying` rounds the burned vTokens up: the payout is the burned vTokens at the stored rate, rounded
-/// down, and never less than the amount asked
-rule redeemUnderlyingRoundsUp(env e, uint256 amount) {
+/// `redeemUnderlying` and `redeemUnderlyingBehalf` burn exactly ceil(amount * 1e18 / rate) vTokens from the redeemer
+/// and pay out the burned vTokens at the stored rate, rounded down, never less than the amount asked; no other
+/// account's vTokens or debt change
+rule redeemUnderlyingRoundsUp(env e, address redeemer, uint256 amount, bool behalf, address other) {
     requireOutsideCaller(e);
     requireAccrued(e);
+    if (!behalf) {
+        require redeemer == e.msg.sender;
+    }
+    require other != redeemer;
     uint256 rate = exchangeRateStored();
-    uint256 tokens0 = accountTokensOf(e.msg.sender);
-    uint256 cash0 = internalCash();
-    redeemUnderlying(e, amount);
-    mathint burned = tokens0 - accountTokensOf(e.msg.sender);
+    mathint tokens0 = accountTokensOf(redeemer);
+    mathint cash0 = internalCash();
+    uint256 otherTokens0 = accountTokensOf(other);
+    uint256 otherPrincipal0 = borrowPrincipalOf(other);
+    if (behalf) {
+        redeemUnderlyingBehalf(e, redeemer, amount);
+    } else {
+        redeemUnderlying(e, amount);
+    }
+    mathint burned = tokens0 - accountTokensOf(redeemer);
     mathint paid = cash0 - internalCash();
+    // Ceiling: the floor quotient, plus one when the division leaves a remainder
+    mathint floorTokens = amount * 10^18 / rate;
+    mathint ceilTokens = floorTokens * rate == amount * 10^18 ? floorTokens : floorTokens + 1;
+    assert burned == ceilTokens;
     assert paid == rate * burned / 10^18;
     assert paid >= to_mathint(amount);
+    assert accountTokensOf(other) == otherTokens0 && borrowPrincipalOf(other) == otherPrincipal0;
 }
 
-rule redeemUnderlyingRoundsUpSatisfy(env e, uint256 amount) {
+rule redeemUnderlyingRoundsUpSatisfy(env e, address redeemer, uint256 amount, bool behalf) {
     requireOutsideCaller(e);
     requireAccrued(e);
-    uint256 rate = exchangeRateStored();
+    if (!behalf) {
+        require redeemer == e.msg.sender;
+    }
     uint256 cash0 = internalCash();
-    redeemUnderlying(e, amount);
-    satisfy to_mathint(cash0 - internalCash()) > to_mathint(amount);
+    if (behalf) {
+        redeemUnderlyingBehalf(e, redeemer, amount);
+    } else {
+        redeemUnderlying(e, amount);
+    }
+    satisfy to_mathint(cash0 - internalCash()) > to_mathint(amount) && (behalf => redeemer != e.msg.sender);
 }
 
 /// A mint that gives the minter no vTokens takes less than the price of one vToken unit: the minted vTokens are
@@ -421,5 +443,245 @@ rule selfTransferRefused(env e, address src, uint256 amount, bool viaFrom) {
 
 rule transferSatisfy(env e, address dst, uint256 amount) {
     transfer(e, dst, amount);
+    satisfy amount > 0;
+}
+
+/* ---------- seize split ---------- */
+
+/// `seize` takes `seizeTokens` from the borrower. The protocol cut is
+/// floor(floor(seizeTokens * share / 1e18) * 1e18 / incentive) vTokens (VToken.sol:1294-1295) and leaves the supply;
+/// the liquidator gets the rest. No other account's vTokens change.
+rule seizeSplitExact(env e, address liquidator, address borrower, uint256 seizeTokens, address other) {
+    require other != liquidator && other != borrower;
+    uint256 share = protocolSeizeShareMantissa();
+    uint256 incentive = incentiveG[currentContract];
+    mathint supply0 = totalSupply();
+    mathint borrowerTokens0 = accountTokensOf(borrower);
+    mathint liquidatorTokens0 = accountTokensOf(liquidator);
+    uint256 otherTokens0 = accountTokensOf(other);
+    seize(e, liquidator, borrower, seizeTokens);
+    mathint protocolTokens = (seizeTokens * share / 10^18) * 10^18 / incentive;
+    assert borrowerTokens0 - accountTokensOf(borrower) == to_mathint(seizeTokens);
+    assert accountTokensOf(liquidator) - liquidatorTokens0 == seizeTokens - protocolTokens;
+    assert supply0 - totalSupply() == protocolTokens;
+    assert accountTokensOf(other) == otherTokens0;
+}
+
+rule seizeSplitExactSatisfy(env e, address liquidator, address borrower, uint256 seizeTokens) {
+    mathint supply0 = totalSupply();
+    seize(e, liquidator, borrower, seizeTokens);
+    satisfy supply0 - totalSupply() > 0;
+}
+
+/* ---------- Comptroller hook arguments ---------- */
+
+/*
+ * Each entry point calls its `pre*Hook` with this market, the right accounts and the real amount. The rules are
+ * parametric over the entry points of one hook, so each entry point is checked, and reached, on its own.
+ * Each starts with no recorded call: `hookCalledG` is spec bookkeeping, so clearing it assumes nothing about the
+ * market, and the checks then see this call's hook.
+ */
+
+/// `mint` and `mintBehalf` pass the minter and the amount asked
+rule preMintHookGetsCallArgs(env e, method f, address minter, uint256 amount) filtered {
+    f -> f.selector == sig:mint(uint256).selector || f.selector == sig:mintBehalf(address, uint256).selector
+} {
+    require !hookCalledG[0];
+    if (f.selector == sig:mint(uint256).selector) {
+        require minter == e.msg.sender;
+        mint(e, amount);
+    } else {
+        mintBehalf(e, minter, amount);
+    }
+    assert hookCalledG[0] && hookMarketG[0] == currentContract;
+    assert hookArg1G[0] == minter && hookAmountG[0] == amount;
+}
+
+rule preMintHookGetsCallArgsSatisfy(env e, method f, address minter, uint256 amount) filtered {
+    f -> f.selector == sig:mint(uint256).selector || f.selector == sig:mintBehalf(address, uint256).selector
+} {
+    if (f.selector == sig:mint(uint256).selector) {
+        require minter == e.msg.sender;
+        mint(e, amount);
+    } else {
+        mintBehalf(e, minter, amount);
+    }
+    satisfy amount > 0;
+}
+
+definition isRedeem(method f) returns bool =
+    f.selector == sig:redeem(uint256).selector ||
+    f.selector == sig:redeemBehalf(address, uint256).selector ||
+    f.selector == sig:redeemUnderlying(uint256).selector ||
+    f.selector == sig:redeemUnderlyingBehalf(address, uint256).selector;
+
+/// The four redeem forms pass the redeemer and the vTokens actually burned: the input for `redeem` and
+/// `redeemBehalf`, the rounded-up vTokens for the underlying forms
+rule preRedeemHookGetsCallArgs(env e, method f, address redeemer, uint256 amount) filtered { f -> isRedeem(f) } {
+    require !hookCalledG[1];
+    mathint tokens0 = accountTokensOf(redeemer);
+    if (f.selector == sig:redeem(uint256).selector) {
+        require redeemer == e.msg.sender;
+        redeem(e, amount);
+    } else if (f.selector == sig:redeemBehalf(address, uint256).selector) {
+        redeemBehalf(e, redeemer, amount);
+    } else if (f.selector == sig:redeemUnderlying(uint256).selector) {
+        require redeemer == e.msg.sender;
+        redeemUnderlying(e, amount);
+    } else {
+        redeemUnderlyingBehalf(e, redeemer, amount);
+    }
+    bool byTokens = f.selector == sig:redeem(uint256).selector ||
+        f.selector == sig:redeemBehalf(address, uint256).selector;
+    assert hookCalledG[1] && hookMarketG[1] == currentContract && hookArg1G[1] == redeemer;
+    assert to_mathint(hookAmountG[1]) == tokens0 - accountTokensOf(redeemer);
+    assert byTokens => hookAmountG[1] == amount;
+}
+
+rule preRedeemHookGetsCallArgsSatisfy(env e, method f, address redeemer, uint256 amount) filtered {
+    f -> isRedeem(f)
+} {
+    if (f.selector == sig:redeem(uint256).selector) {
+        require redeemer == e.msg.sender;
+        redeem(e, amount);
+    } else if (f.selector == sig:redeemBehalf(address, uint256).selector) {
+        redeemBehalf(e, redeemer, amount);
+    } else if (f.selector == sig:redeemUnderlying(uint256).selector) {
+        require redeemer == e.msg.sender;
+        redeemUnderlying(e, amount);
+    } else {
+        redeemUnderlyingBehalf(e, redeemer, amount);
+    }
+    satisfy hookAmountG[1] > 0;
+}
+
+/// `borrow` and `borrowBehalf` pass the borrower and the amount asked
+rule preBorrowHookGetsCallArgs(env e, method f, address borrower, uint256 amount) filtered {
+    f -> f.selector == sig:borrow(uint256).selector || f.selector == sig:borrowBehalf(address, uint256).selector
+} {
+    require !hookCalledG[2];
+    if (f.selector == sig:borrow(uint256).selector) {
+        require borrower == e.msg.sender;
+        borrow(e, amount);
+    } else {
+        borrowBehalf(e, borrower, amount);
+    }
+    assert hookCalledG[2] && hookMarketG[2] == currentContract;
+    assert hookArg1G[2] == borrower && hookAmountG[2] == amount;
+}
+
+rule preBorrowHookGetsCallArgsSatisfy(env e, method f, address borrower, uint256 amount) filtered {
+    f -> f.selector == sig:borrow(uint256).selector || f.selector == sig:borrowBehalf(address, uint256).selector
+} {
+    if (f.selector == sig:borrow(uint256).selector) {
+        require borrower == e.msg.sender;
+        borrow(e, amount);
+    } else {
+        borrowBehalf(e, borrower, amount);
+    }
+    satisfy amount > 0;
+}
+
+/// `repayBorrow` and `repayBorrowBehalf` pass the borrower (the hook takes no amount)
+rule preRepayHookGetsCallArgs(env e, method f, address borrower, uint256 amount) filtered {
+    f -> f.selector == sig:repayBorrow(uint256).selector ||
+         f.selector == sig:repayBorrowBehalf(address, uint256).selector
+} {
+    require !hookCalledG[3];
+    if (f.selector == sig:repayBorrow(uint256).selector) {
+        require borrower == e.msg.sender;
+        repayBorrow(e, amount);
+    } else {
+        repayBorrowBehalf(e, borrower, amount);
+    }
+    assert hookCalledG[3] && hookMarketG[3] == currentContract && hookArg1G[3] == borrower;
+}
+
+rule preRepayHookGetsCallArgsSatisfy(env e, method f, address borrower, uint256 amount) filtered {
+    f -> f.selector == sig:repayBorrow(uint256).selector ||
+         f.selector == sig:repayBorrowBehalf(address, uint256).selector
+} {
+    if (f.selector == sig:repayBorrow(uint256).selector) {
+        require borrower == e.msg.sender;
+        repayBorrow(e, amount);
+    } else {
+        repayBorrowBehalf(e, borrower, amount);
+    }
+    satisfy borrower != e.msg.sender || amount > 0;
+}
+
+/// `liquidateBorrow` and `forceLiquidateBorrow` pass the collateral market, the borrower, the repay amount asked and
+/// the skip flag (always false for `liquidateBorrow`)
+rule preLiquidateHookGetsCallArgs(
+    env e, method f, address liquidator, address borrower, uint256 amount, address collateral, bool skip
+) filtered {
+    f -> f.selector == sig:liquidateBorrow(address, uint256, address).selector ||
+         f.selector == sig:forceLiquidateBorrow(address, address, uint256, address, bool).selector
+} {
+    require !hookCalledG[4];
+    if (f.selector == sig:liquidateBorrow(address, uint256, address).selector) {
+        require !skip;
+        liquidateBorrow(e, borrower, amount, collateral);
+    } else {
+        forceLiquidateBorrow(e, liquidator, borrower, amount, collateral, skip);
+    }
+    assert hookCalledG[4] && hookMarketG[4] == currentContract;
+    assert hookArg1G[4] == collateral && hookArg2G[4] == borrower;
+    assert hookAmountG[4] == amount && hookFlagG[4] == skip;
+}
+
+rule preLiquidateHookGetsCallArgsSatisfy(
+    env e, method f, address liquidator, address borrower, uint256 amount, address collateral, bool skip
+) filtered {
+    f -> f.selector == sig:liquidateBorrow(address, uint256, address).selector ||
+         f.selector == sig:forceLiquidateBorrow(address, address, uint256, address, bool).selector
+} {
+    if (f.selector == sig:liquidateBorrow(address, uint256, address).selector) {
+        liquidateBorrow(e, borrower, amount, collateral);
+    } else {
+        forceLiquidateBorrow(e, liquidator, borrower, amount, collateral, skip);
+    }
+    satisfy collateral != currentContract;
+}
+
+/// `seize` passes the caller as the seizer market, then the liquidator and the borrower
+rule preSeizeHookGetsCallArgs(env e, address liquidator, address borrower, uint256 seizeTokens) {
+    require !hookCalledG[5];
+    seize(e, liquidator, borrower, seizeTokens);
+    assert hookCalledG[5] && hookMarketG[5] == currentContract && hookArg1G[5] == e.msg.sender;
+    assert hookArg2G[5] == liquidator && hookArg3G[5] == borrower;
+}
+
+rule preSeizeHookGetsCallArgsSatisfy(env e, address liquidator, address borrower, uint256 seizeTokens) {
+    seize(e, liquidator, borrower, seizeTokens);
+    satisfy seizeTokens > 0 && e.msg.sender != currentContract;
+}
+
+/// `transfer` and `transferFrom` pass the source, the destination and the vTokens moved
+rule preTransferHookGetsCallArgs(env e, method f, address src, address dst, uint256 amount) filtered {
+    f -> f.selector == sig:transfer(address, uint256).selector ||
+         f.selector == sig:transferFrom(address, address, uint256).selector
+} {
+    require !hookCalledG[6];
+    if (f.selector == sig:transfer(address, uint256).selector) {
+        require src == e.msg.sender;
+        transfer(e, dst, amount);
+    } else {
+        transferFrom(e, src, dst, amount);
+    }
+    assert hookCalledG[6] && hookMarketG[6] == currentContract;
+    assert hookArg1G[6] == src && hookArg2G[6] == dst && hookAmountG[6] == amount;
+}
+
+rule preTransferHookGetsCallArgsSatisfy(env e, method f, address src, address dst, uint256 amount) filtered {
+    f -> f.selector == sig:transfer(address, uint256).selector ||
+         f.selector == sig:transferFrom(address, address, uint256).selector
+} {
+    if (f.selector == sig:transfer(address, uint256).selector) {
+        require src == e.msg.sender;
+        transfer(e, dst, amount);
+    } else {
+        transferFrom(e, src, dst, amount);
+    }
     satisfy amount > 0;
 }

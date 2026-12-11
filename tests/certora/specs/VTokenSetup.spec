@@ -13,7 +13,8 @@ import "OracleSummaries.spec";
  * - Comptroller hooks (`pre*Hook` and `*Verify`): each may revert, read from `hookRevertsG`, and changes nothing in
  *   this market. The real hooks revert on a failed check instead of returning a code, and the `*Verify` hooks of
  *   the plain pool call Prime, which can revert. The hooks only read market views and write Comptroller, reward and
- *   Prime storage, so no hook writes this market. Each call is recorded in `hookCalledG`.
+ *   Prime storage, so no hook writes this market. Each call is recorded in `hookCalledG`, and the
+ *   arguments of each `pre*Hook` in the `hook*G` ghosts below.
  * - Seize amount (`liquidateCalculateSeizeTokens`): the Comptroller's own formula, written out below, over the oracle
  *   ghost prices. It reverts where the Comptroller does: a zero price, an overflow, a zero denominator.
  * - Liquidation incentive, delegate approvals, `isComptroller`: any value, from ghosts. These are Comptroller
@@ -64,13 +65,19 @@ methods {
     function borrowBalanceStored(address) external returns (uint256) envfree;
 
     // Comptroller hooks: may revert, change nothing in this market
-    function _.preMintHook(address, address, uint256) external => hookCVL(0) expect void;
-    function _.preRedeemHook(address, address, uint256) external => hookCVL(1) expect void;
-    function _.preBorrowHook(address, address, uint256) external => hookCVL(2) expect void;
-    function _.preRepayHook(address, address) external => hookCVL(3) expect void;
-    function _.preLiquidateHook(address, address, address, uint256, bool) external => hookCVL(4) expect void;
-    function _.preSeizeHook(address, address, address, address) external => hookCVL(5) expect void;
-    function _.preTransferHook(address, address, address, uint256) external => hookCVL(6) expect void;
+    function _.preMintHook(address m, address minter, uint256 amount) external =>
+        hookAccountAmountCVL(0, m, minter, amount) expect void;
+    function _.preRedeemHook(address m, address redeemer, uint256 tokens) external =>
+        hookAccountAmountCVL(1, m, redeemer, tokens) expect void;
+    function _.preBorrowHook(address m, address borrower, uint256 amount) external =>
+        hookAccountAmountCVL(2, m, borrower, amount) expect void;
+    function _.preRepayHook(address m, address borrower) external => hookRepayCVL(m, borrower) expect void;
+    function _.preLiquidateHook(address m, address collateral, address borrower, uint256 amount, bool skip) external =>
+        hookLiquidateCVL(m, collateral, borrower, amount, skip) expect void;
+    function _.preSeizeHook(address m, address seizer, address liquidator, address borrower) external =>
+        hookSeizeCVL(m, seizer, liquidator, borrower) expect void;
+    function _.preTransferHook(address m, address src, address dst, uint256 tokens) external =>
+        hookTransferCVL(m, src, dst, tokens) expect void;
     function _.mintVerify(address, address, uint256, uint256) external => hookCVL(7) expect void;
     function _.redeemVerify(address, address, uint256, uint256) external => hookCVL(8) expect void;
     function _.borrowVerify(address, address, uint256) external => hookCVL(9) expect void;
@@ -114,6 +121,56 @@ function hookCVL(uint8 id) {
         revert("comptroller hook rejected");
     }
     hookCalledG[id] = true;
+}
+
+/// Arguments of the last call to each `pre*Hook` (ids 0-6), recorded after it passes. `hookMarketG` is the market
+/// argument; `hookArg1G`, `hookArg2G`, `hookArg3G` are the address arguments after it, in order; `hookAmountG` is
+/// the amount and `hookFlagG` the bool, where the hook has them.
+ghost mapping(uint8 => address) hookMarketG;
+ghost mapping(uint8 => address) hookArg1G;
+ghost mapping(uint8 => address) hookArg2G;
+ghost mapping(uint8 => address) hookArg3G;
+ghost mapping(uint8 => uint256) hookAmountG;
+ghost mapping(uint8 => bool) hookFlagG;
+
+/// `preMintHook`, `preRedeemHook`, `preBorrowHook`: (market, account, amount)
+function hookAccountAmountCVL(uint8 id, address market, address account, uint256 amount) {
+    hookCVL(id);
+    hookMarketG[id] = market;
+    hookArg1G[id] = account;
+    hookAmountG[id] = amount;
+}
+
+/// `preRepayHook`: (market, borrower), no amount
+function hookRepayCVL(address market, address borrower) {
+    hookCVL(3);
+    hookMarketG[3] = market;
+    hookArg1G[3] = borrower;
+}
+
+function hookLiquidateCVL(address market, address collateral, address borrower, uint256 amount, bool skip) {
+    hookCVL(4);
+    hookMarketG[4] = market;
+    hookArg1G[4] = collateral;
+    hookArg2G[4] = borrower;
+    hookAmountG[4] = amount;
+    hookFlagG[4] = skip;
+}
+
+function hookSeizeCVL(address market, address seizer, address liquidator, address borrower) {
+    hookCVL(5);
+    hookMarketG[5] = market;
+    hookArg1G[5] = seizer;
+    hookArg2G[5] = liquidator;
+    hookArg3G[5] = borrower;
+}
+
+function hookTransferCVL(address market, address src, address dst, uint256 tokens) {
+    hookCVL(6);
+    hookMarketG[6] = market;
+    hookArg1G[6] = src;
+    hookArg2G[6] = dst;
+    hookAmountG[6] = tokens;
 }
 
 /// Liquidation incentive per collateral market. The plain pool uses one value for every market; a spoke pool may
