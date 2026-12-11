@@ -226,11 +226,47 @@ rule healRefreshesBeforeDeciding(env e, address u) {
     assert allAssetsRefreshed(u);
 }
 
+/// Each heal repayment rounds against the healer: it is at least the borrow's share of the debt the collateral
+/// can clear (`maxClearableDebt`), rounded up. Spoke pool only: the plain pool rounds it down.
+rule healRepaymentRoundsUp(env e, address u, address m) {
+    requireDistinctAssets(u);
+    require assetsLength(u) >= 1 && assetAt(u, 0) == m && marketListed(m);
+    mathint debt = totalDebtCVL(u);
+    mathint clearable = totalClearableCVL(u);
+    uint256 balance = vBorrowsG[m][u];
+    mathint repaid0 = healRepaidG[m][u];
+    healAccount(e, u);
+    mathint repaid = healRepaidG[m][u] - repaid0;
+    assert repaid * debt >= balance * clearable;
+}
+rule healRepaymentRoundsUpSatisfy(env e, address u, address m) {
+    requireDistinctAssets(u);
+    require assetsLength(u) >= 1 && assetAt(u, 0) == m && marketListed(m);
+    mathint repaid0 = healRepaidG[m][u];
+    healAccount(e, u);
+    satisfy healRepaidG[m][u] > repaid0;
+}
+
 rule healRepaymentSatisfy(env e, address u, address m) {
     require assetsLength(u) >= 1 && assetAt(u, 0) == m;
     mathint repaid0 = healRepaidG[m][u];
     healAccount(e, u);
     satisfy healRepaidG[m][u] - repaid0 > 0;
+}
+
+/// A heal is blocked while liquidations are paused in a market the account owes. Spoke pool only: the plain
+/// pool's heal does not check the liquidation pause.
+rule healBlockedWhenLiquidatePaused(env e, address u, address m) {
+    require assetsLength(u) >= 1 && assetAt(u, 0) == m && marketListed(m);
+    require vBorrowsG[m][u] > 0 && actionPausedFlag(m, LIQUIDATE());
+    healAccount@withrevert(e, u);
+    assert lastReverted;
+}
+rule healBlockedWhenLiquidatePausedSatisfy(env e, address u, address m) {
+    require assetsLength(u) >= 1 && assetAt(u, 0) == m && marketListed(m);
+    require vBorrowsG[m][u] > 0 && actionPausedFlag(m, LIQUIDATE());
+    healAccount@withrevert(e, u);
+    satisfy lastReverted;
 }
 
 /// A heal is blocked while seizing is paused in a market where the account holds vTokens
@@ -275,6 +311,21 @@ rule liquidateAccountSatisfy(env e, address b, ComptrollerStorage.LiquidationOrd
     require orders.length == 2;
     liquidateAccount(e, b, orders);
     satisfy orders[0].vTokenBorrowed != orders[1].vTokenBorrowed;
+}
+
+/// A batch liquidation accrues and reprices every market of the account before it decides. Spoke pool only: the
+/// plain pool takes its snapshot first and only refreshes the markets its orders touch.
+rule liquidateAccountRefreshesBeforeDeciding(env e, address b, ComptrollerStorage.LiquidationOrder[] orders) {
+    require assetsLength(b) <= 2 && orders.length <= 2; // loop bound
+    requireNotRefreshed(b);
+    liquidateAccount(e, b, orders);
+    assert allAssetsRefreshed(b);
+}
+rule liquidateAccountRefreshesBeforeDecidingSatisfy(env e, address b, ComptrollerStorage.LiquidationOrder[] orders) {
+    require assetsLength(b) <= 2 && orders.length <= 2; // loop bound
+    requireNotRefreshed(b);
+    liquidateAccount(e, b, orders);
+    satisfy assetsLength(b) == 2 && allAssetsRefreshed(b);
 }
 
 /// Self liquidation, a zero amount or the max amount in any order makes a batch liquidation revert

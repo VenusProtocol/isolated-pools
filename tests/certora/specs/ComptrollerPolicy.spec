@@ -355,6 +355,32 @@ rule repayAndRedeemSatisfy(env e, address vToken, address a, uint256 tokens) {
     satisfy membership(vToken, a) && tokens > 0;
 }
 
+/// An account with no balance and no debt in a market can always leave it, even with a broken price elsewhere.
+/// Spoke pool only: the plain pool prices every entered market even for a zero amount.
+rule emptyAccountCanAlwaysExit(env e, address vToken) {
+    address s = e.msg.sender;
+    require e.msg.value == 0;
+    require assetsLength(s) <= 2; // loop bound
+    requireInvariant membershipMatchesAssets(s);
+    require vTokensG[vToken][s] == 0 && vBorrowsG[vToken][s] == 0;
+    require marketListed(vToken) && !actionPausedFlag(vToken, EXIT_MARKET());
+    // The oracle is a deployed contract (a call to an address without code reverts before any summary applies)
+    require nativeCodesize[oracle()] > 0;
+    exitMarket@withrevert(e, vToken);
+    assert !lastReverted;
+}
+rule emptyAccountCanAlwaysExitSatisfy(env e, address vToken) {
+    address s = e.msg.sender;
+    require e.msg.value == 0;
+    require assetsLength(s) <= 2; // loop bound
+    requireInvariant membershipMatchesAssets(s);
+    require vTokensG[vToken][s] == 0 && vBorrowsG[vToken][s] == 0;
+    require marketListed(vToken) && !actionPausedFlag(vToken, EXIT_MARKET());
+    require nativeCodesize[oracle()] > 0;
+    exitMarket@withrevert(e, vToken);
+    satisfy !lastReverted && assetsLength(s) == 1;
+}
+
 /* ---------- Prime ---------- */
 
 /// The post action hooks revert only when Prime does, for the account and market they report. On the spoke pool
