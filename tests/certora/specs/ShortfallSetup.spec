@@ -3,9 +3,11 @@ import "OracleSummaries.spec";
 /*
  * Shared setup for the Shortfall specs. `currentContract` is `ShortfallStateHarness` (develop `Shortfall`).
  *
- * - Tokens: every market's underlying is `tokenT` (ERC20Standard) and the risk fund's base asset is `tokenB` (a second
- *   standard token). Both are real token code, so balances move exactly as transfers say. No fee on transfer: the
- *   exact-amount rules assume the token delivers what is asked. Calls on a token address go to one of the two models.
+ * - Tokens: in an auction set up by `auctionShape`, the market at index 0 has underlying `tokenT` (ERC20Standard), the
+ *   market at index 1 has `tokenT2` (MarketToken2), and the risk fund's base asset is `tokenB` (BaseAssetToken). All
+ *   three are real token code at distinct addresses (separate contracts in the scene), so balances move exactly as
+ *   transfers say. No fee on transfer: the exact-amount rules assume the token delivers what is asked. Calls on a
+ *   token address go to one of the three models.
  * - Pool registry `getPoolByComptroller`: returns the pool of a registered comptroller, else an empty pool.
  * - Comptroller: `getAllMarkets` returns up to 2 distinct markets (loop_iter 2); `oracle` reads a ghost.
  * - Market: `badDebt` reads a ghost. `badDebtRecovered` applies `VToken.badDebtRecovered`: reverts unless this
@@ -15,10 +17,12 @@ import "OracleSummaries.spec";
  * - Risk fund: `convertibleBaseAsset` is `tokenB`. `transferReserveForAuction` applies `RiskFundV2`: reverts if this
  *   Shortfall is not its shortfall or the pool reserve is short, then sends exactly `amount` of `tokenB` from the
  *   risk fund to this Shortfall and returns `amount`.
- * - Access Control Manager: `aclAllowedG[caller]`, one answer per caller.
+ * - Access Control Manager: `aclAllowedG[caller]`. The signature string is not modelled; each access rule calls one
+ *   function, so one answer per caller is enough.
  */
 
 using ERC20Standard as tokenT;
+using MarketToken2 as tokenT2;
 using BaseAssetToken as tokenB;
 
 methods {
@@ -52,6 +56,7 @@ methods {
     function isTimeBased() external returns (bool) envfree;
 
     function tokenT.balanceOf(address) external returns (uint256) envfree;
+    function tokenT2.balanceOf(address) external returns (uint256) envfree;
     function tokenB.balanceOf(address) external returns (uint256) envfree;
 
     // Token calls on an address
@@ -65,7 +70,7 @@ methods {
     function _.oracle() external => poolOracleG[calledContract] expect address;
 
     // Market
-    function _.underlying() external => underlyingCVL() expect address;
+    function _.underlying() external => underlyingG[calledContract] expect address;
     function _.badDebt() external => vBadDebtG[calledContract] expect uint256;
     function _.badDebtRecovered(uint256 amount) external => badDebtRecoveredCVL(calledContract, amount) expect void;
 
@@ -92,6 +97,9 @@ definition MAX_BPS() returns mathint = 10000;
 
 persistent ghost mapping(address => bool) aclAllowedG;
 
+/// Each market's underlying token, fixed for the market's life
+persistent ghost mapping(address => address) underlyingG;
+
 /// Comptrollers listed in the pool registry
 persistent ghost mapping(address => bool) poolRegisteredG;
 persistent ghost mapping(address => address) poolOracleG;
@@ -117,7 +125,7 @@ function poolCVL(address comptroller) returns PoolRegistryInterface.VenusPool {
 
 /// A market of the pool is a VToken: not this Shortfall and not one of the tokens
 function isMarketAddress(address m) returns bool {
-    return m != currentContract && m != tokenT && m != tokenB;
+    return m != currentContract && m != tokenT && m != tokenT2 && m != tokenB;
 }
 
 /// Bound: loop_iter 2 checks at most 2 markets per pool; the Comptroller lists each market once
@@ -127,10 +135,6 @@ function allMarketsCVL() returns address[] {
     require ms.length >= 1 => isMarketAddress(ms[0]);
     require ms.length == 2 => isMarketAddress(ms[1]) && ms[0] != ms[1];
     return ms;
-}
-
-function underlyingCVL() returns address {
-    return tokenT;
 }
 
 function baseAssetCVL() returns address {
@@ -163,23 +167,35 @@ function transferReserveCVL(address fund, address comptroller, uint256 amount) r
     return amount;
 }
 
-/// Shape of an auction already in storage, the same bound `allMarketsCVL` puts on a new one
+/// Shape of an auction already in storage, the same bound `allMarketsCVL` puts on a new one. The two markets hold
+/// different underlyings, so paying one market's amount in the other market's token is visible.
 function auctionShape(address c) {
     uint256 n = auctionMarketsLength(c);
     require n <= 2;
-    require n >= 1 => isMarketAddress(auctionMarketAt(c, 0));
-    require n == 2 => isMarketAddress(auctionMarketAt(c, 1)) && auctionMarketAt(c, 0) != auctionMarketAt(c, 1);
+    require n >= 1 => isMarketAddress(auctionMarketAt(c, 0)) && underlyingG[auctionMarketAt(c, 0)] == tokenT;
+    require n == 2 => isMarketAddress(auctionMarketAt(c, 1)) && auctionMarketAt(c, 0) != auctionMarketAt(c, 1) &&
+        underlyingG[auctionMarketAt(c, 1)] == tokenT2;
 }
 
-/// Tokens Shortfall holds for the current bidder of pool `c`: the bids of a started auction that has a bidder
-function liveBids(address c) returns mathint {
-    if (auctionStatus(c) != STARTED() || highestBidder(c) == 0) {
+/// Balance of `a` in the underlying of the market at index `i` of a shaped auction
+function marketTokenBalance(uint256 i, address a) returns mathint {
+    if (i == 0) {
+        return tokenT.balanceOf(a);
+    }
+    return tokenT2.balanceOf(a);
+}
+
+/// Tokens Shortfall holds for the current bidder of pool `c` in the market at index `i`
+function liveBidAt(address c, uint256 i) returns mathint {
+    if (auctionStatus(c) != STARTED() || highestBidder(c) == 0 || auctionMarketsLength(c) <= i) {
         return 0;
     }
-    uint256 n = auctionMarketsLength(c);
-    mathint first = n >= 1 ? to_mathint(bidAmountOf(c, auctionMarketAt(c, 0))) : 0;
-    mathint second = n >= 2 ? to_mathint(bidAmountOf(c, auctionMarketAt(c, 1))) : 0;
-    return first + second;
+    return bidAmountOf(c, auctionMarketAt(c, i));
+}
+
+/// Tokens Shortfall holds for the current bidder of pool `c`, over all its markets
+function liveBids(address c) returns mathint {
+    return liveBidAt(c, 0) + liveBidAt(c, 1);
 }
 
 /// The four calls that act on one pool's auction, called on pool `c`

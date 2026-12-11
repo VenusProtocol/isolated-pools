@@ -4,7 +4,8 @@
  * - Wrapped native token: the repo's `WrappedNative` (contracts/test), linked as `wNativeToken`.
  * - Market (`vWNativeToken`): each call applies what `VToken.sol` does for the gateway, with the wrapped token moved
  *   by the real token code. `mintBehalf` pulls exactly `amount` from the gateway; `redeemBehalf` sends
- *   tokens x exchange rate / 1e18 and `redeemUnderlyingBehalf` exactly `amount` to the gateway; `borrowBehalf` sends
+ *   tokens x exchange rate / 1e18 to the gateway; `redeemUnderlyingBehalf` sends any `paid >= amount`, since the
+ *   market burns vTokens rounded up and pays for every token burned; `borrowBehalf` sends
  *   exactly `amount` to the gateway if the borrower approved it as delegate; `repayBorrowBehalf` pulls
  *   min(amount, debt) and lowers the debt. Each may also revert, read from `vTokenRevertsG` (pauses, liquidity,
  *   caps: the VToken and Comptroller specs cover those). The account each call acts for is recorded.
@@ -26,7 +27,7 @@ methods {
     function _.redeemBehalf(address redeemer, uint256 tokens) external =>
         redeemCVL(calledContract, redeemer, require_uint256((tokens * vRateG) / 10^18)) expect uint256;
     function _.redeemUnderlyingBehalf(address redeemer, uint256 amount) external =>
-        redeemCVL(calledContract, redeemer, amount) expect uint256;
+        redeemUnderlyingCVL(calledContract, redeemer, amount) expect uint256;
     function _.borrowBehalf(address borrower, uint256 amount) external =>
         borrowBehalfCVL(calledContract, borrower, amount) expect uint256;
     function _.repayBorrowBehalf(address borrower, uint256 amount) external =>
@@ -43,6 +44,9 @@ ghost mapping(address => uint256) vDebtG;
 ghost address actedForG;
 ghost bool marketCalledG;
 ghost mapping(address => mathint) mintedForG;
+
+/// The amount the last redeem paid the gateway
+ghost uint256 redeemPaidG;
 
 function marketEnv(env eV, address vToken) {
     require eV.msg.sender == vToken;
@@ -71,7 +75,16 @@ function redeemCVL(address vToken, address redeemer, uint256 amount) returns uin
     env eV;
     marketEnv(eV, vToken);
     require wnative.transfer(eV, currentContract, amount);
+    redeemPaidG = amount;
     return 0;
+}
+
+/// Bound: the market burns ceil(amount x 1e18 / rate) vTokens and pays rate x burned / 1e18, which is at least
+/// `amount`
+function redeemUnderlyingCVL(address vToken, address redeemer, uint256 amount) returns uint256 {
+    uint256 paid;
+    require paid >= amount;
+    return redeemCVL(vToken, redeemer, paid);
 }
 
 function borrowBehalfCVL(address vToken, address borrower, uint256 amount) returns uint256 {
@@ -169,25 +182,34 @@ rule borrowPaysCallerSatisfy(env e, uint256 amount) {
     satisfy amount > 0;
 }
 
-/// A redeem (either form) sends the caller exactly what the market paid out, in native token
-rule redeemPaysCaller(env e, uint256 amount) {
+/// A redeem (either form) sends the caller exactly what the market paid out, in native token: the paid amount for
+/// `redeemUnderlyingAndUnwrap`, which may exceed the input, and tokens x rate / 1e18 for `redeemAndUnwrap`
+rule redeemPaysCaller(env e, bool underlying, uint256 amount) {
+    gatewaySetup(e);
+    mathint native0 = nativeBalances[e.msg.sender];
+    if (underlying) {
+        redeemUnderlyingAndUnwrap(e, amount);
+    } else {
+        redeemAndUnwrap(e, amount);
+    }
+    assert actedForG == e.msg.sender;
+    assert nativeBalances[e.msg.sender] - native0 ==
+        (underlying ? to_mathint(redeemPaidG) : (amount * vRateG) / 10^18);
+}
+
+/// Reachability of the underlying form when the market pays more than the input
+rule redeemUnderlyingSatisfy(env e, uint256 amount) {
     gatewaySetup(e);
     mathint native0 = nativeBalances[e.msg.sender];
     redeemUnderlyingAndUnwrap(e, amount);
-    assert actedForG == e.msg.sender;
-    assert nativeBalances[e.msg.sender] - native0 == to_mathint(amount);
+    satisfy redeemPaidG > amount && nativeBalances[e.msg.sender] - native0 == to_mathint(redeemPaidG);
 }
 
-rule redeemUnderlyingSatisfy(env e, uint256 amount) {
-    gatewaySetup(e);
-    redeemUnderlyingAndUnwrap(e, amount);
-    satisfy true;
-}
-
+/// Reachability of the token form with a nonzero payout
 rule redeemTokensSatisfy(env e, uint256 tokens) {
     gatewaySetup(e);
     redeemAndUnwrap(e, tokens);
-    satisfy actedForG == e.msg.sender;
+    satisfy actedForG == e.msg.sender && redeemPaidG > 0;
 }
 
 // ---------------------------------------------------------------- mint path

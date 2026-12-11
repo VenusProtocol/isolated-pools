@@ -6,19 +6,31 @@ import "ShortfallSetup.spec";
  * Solvency is proved per pool and per call: every call keeps (balance - total token debt - live bids of pool c)
  * unchanged for the pool it acts on, and leaves the live bids of every other pool unchanged. Summed over all pools,
  * Shortfall's balance of a token never drops below what it owes in that token, whatever the order of calls.
- * The exact-amount rules assume no fee on transfer (standard token models).
+ * The exact-amount rules assume no fee on transfer (standard token models). Each market of a pool has its own
+ * underlying, so the solvency and payment rules are checked per token.
  */
 
 /// Bound: Shortfall and the token contracts never call Shortfall, so neither can be a bidder
 function callerSetup(env e) {
     require e.msg.sender != 0; // no transaction comes from address zero
-    require e.msg.sender != currentContract && e.msg.sender != tokenT && e.msg.sender != tokenB;
+    require e.msg.sender != currentContract && e.msg.sender != tokenT && e.msg.sender != tokenT2 &&
+        e.msg.sender != tokenB;
     require e.msg.value == 0;
+}
+
+/// Sum over users of `tokenDebt[token][user]`, kept by the store hook below
+ghost mapping(address => mathint) sumTokenDebtG {
+    init_state axiom forall address t. sumTokenDebtG[t] == 0;
+}
+
+hook Sstore tokenDebt[KEY address token][KEY address user] uint256 newDebt (uint256 oldDebt) {
+    sumTokenDebtG[token] = sumTokenDebtG[token] + newDebt - oldDebt;
 }
 
 /// The current bidder is a real caller: never Shortfall itself or one of the tokens
 invariant highestBidderIsOutsider(address c)
-    highestBidder(c) != currentContract && highestBidder(c) != tokenT && highestBidder(c) != tokenB
+    highestBidder(c) != currentContract && highestBidder(c) != tokenT && highestBidder(c) != tokenT2 &&
+        highestBidder(c) != tokenB
     filtered { f -> notInitializer(f) }
     {
         preserved with (env e) {
@@ -35,7 +47,11 @@ function solvencySetup(env e, address c) {
 }
 
 function backedT(address c) returns mathint {
-    return tokenT.balanceOf(currentContract) - totalTokenDebt(tokenT) - liveBids(c);
+    return tokenT.balanceOf(currentContract) - totalTokenDebt(tokenT) - liveBidAt(c, 0);
+}
+
+function backedT2(address c) returns mathint {
+    return tokenT2.balanceOf(currentContract) - totalTokenDebt(tokenT2) - liveBidAt(c, 1);
 }
 
 function backedB() returns mathint {
@@ -49,9 +65,11 @@ function backedB() returns mathint {
 rule placeBidKeepsBidsBacked(env e, address c, uint256 bps, uint256 start) {
     solvencySetup(e, c);
     mathint t0 = backedT(c);
+    mathint t20 = backedT2(c);
     mathint b0 = backedB();
     placeBid(e, c, bps, start);
     assert backedT(c) == t0;
+    assert backedT2(c) == t20;
     assert backedB() == b0;
 }
 
@@ -62,13 +80,21 @@ rule placeBidKeepsBidsBackedSatisfy(env e, address c, uint256 bps, uint256 start
     satisfy liveBids(c) > live0;
 }
 
+rule placeBidSecondMarketSatisfy(env e, address c, uint256 bps, uint256 start) {
+    solvencySetup(e, c);
+    placeBid(e, c, bps, start);
+    satisfy liveBidAt(c, 1) > 0;
+}
+
 /// Closing pays the markets their bids and the winner the risk fund share: nothing held for others moves
 rule closeAuctionKeepsBidsBacked(env e, address c) {
     solvencySetup(e, c);
     mathint t0 = backedT(c);
+    mathint t20 = backedT2(c);
     mathint b0 = backedB();
     closeAuction(e, c);
     assert backedT(c) == t0;
+    assert backedT2(c) == t20;
     assert backedB() == b0;
     assert liveBids(c) == 0;
 }
@@ -80,18 +106,65 @@ rule closeAuctionKeepsBidsBackedSatisfy(env e, address c) {
     satisfy live0 > 0;
 }
 
+rule closeAuctionSecondMarketSatisfy(env e, address c) {
+    solvencySetup(e, c);
+    mathint live0 = liveBidAt(c, 1);
+    closeAuction(e, c);
+    satisfy live0 > 0;
+}
+
+/// Closing pays the risk fund share to the winner and to no one else: the winner's base asset balance plus what
+/// Shortfall owes them in it rises by exactly the share the code computes from the auction
+rule closeAuctionPaysWinnerExactShare(env e, address c, address other) {
+    solvencySetup(e, c);
+    address winner = highestBidder(c);
+    require winner != riskFund(); // the risk fund contract has no function that bids
+    require other != winner && other != currentContract && other != riskFund();
+    mathint seized = seizedRiskFund(c);
+    mathint share = auctionType(c) == LARGE_POOL_DEBT() ? seized : (seized * highestBidBps(c)) / MAX_BPS();
+    mathint w0 = tokenB.balanceOf(winner) + tokenDebt(tokenB, winner);
+    uint256 otherBal0 = tokenB.balanceOf(other);
+    uint256 otherDebt0 = tokenDebt(tokenB, other);
+    closeAuction(e, c);
+    assert tokenB.balanceOf(winner) + tokenDebt(tokenB, winner) == w0 + share;
+    assert tokenB.balanceOf(other) == otherBal0 && tokenDebt(tokenB, other) == otherDebt0;
+}
+
+rule closeAuctionPaysWinnerLargePoolDebtSatisfy(env e, address c) {
+    solvencySetup(e, c);
+    address winner = highestBidder(c);
+    require winner != riskFund(); // the risk fund contract has no function that bids
+    require auctionType(c) == LARGE_POOL_DEBT();
+    mathint w0 = tokenB.balanceOf(winner) + tokenDebt(tokenB, winner);
+    closeAuction(e, c);
+    satisfy tokenB.balanceOf(winner) + tokenDebt(tokenB, winner) > w0;
+}
+
+rule closeAuctionPaysWinnerLargeRiskFundSatisfy(env e, address c) {
+    solvencySetup(e, c);
+    address winner = highestBidder(c);
+    require winner != riskFund(); // the risk fund contract has no function that bids
+    require auctionType(c) == LARGE_RISK_FUND();
+    mathint w0 = tokenB.balanceOf(winner) + tokenDebt(tokenB, winner);
+    closeAuction(e, c);
+    satisfy tokenB.balanceOf(winner) + tokenDebt(tokenB, winner) > w0;
+}
+
 /// Starting or restarting moves no token and leaves no live bid
 rule startAndRestartMoveNoTokens(env e, method f, address c) filtered {
     f -> f.selector == sig:startAuction(address).selector || f.selector == sig:restartAuction(address).selector
 } {
     solvencySetup(e, c);
     uint256 t0 = tokenT.balanceOf(currentContract);
+    uint256 t20 = tokenT2.balanceOf(currentContract);
     uint256 b0 = tokenB.balanceOf(currentContract);
     uint256 dt0 = totalTokenDebt(tokenT);
+    uint256 dt20 = totalTokenDebt(tokenT2);
     uint256 db0 = totalTokenDebt(tokenB);
     callOnPool(e, f, c);
-    assert tokenT.balanceOf(currentContract) == t0 && tokenB.balanceOf(currentContract) == b0;
-    assert totalTokenDebt(tokenT) == dt0 && totalTokenDebt(tokenB) == db0;
+    assert tokenT.balanceOf(currentContract) == t0 && tokenT2.balanceOf(currentContract) == t20 &&
+        tokenB.balanceOf(currentContract) == b0;
+    assert totalTokenDebt(tokenT) == dt0 && totalTokenDebt(tokenT2) == dt20 && totalTokenDebt(tokenB) == db0;
     assert liveBids(c) == 0;
 }
 
@@ -106,12 +179,14 @@ rule startAndRestartSatisfy(env e, method f, address c) filtered {
 /// A debt claim pays out exactly what it removes from the debt, and touches no bid
 rule claimTokenDebtKeepsBidsBacked(env e, address token, uint256 amount, address c) {
     solvencySetup(e, c);
-    require token == tokenT || token == tokenB;
+    require token == tokenT || token == tokenT2 || token == tokenB;
     mathint t0 = backedT(c);
+    mathint t20 = backedT2(c);
     mathint b0 = backedB();
     mathint live0 = liveBids(c);
     claimTokenDebt(e, token, amount);
     assert backedT(c) == t0;
+    assert backedT2(c) == t20;
     assert backedB() == b0;
     assert liveBids(c) == live0;
 }
@@ -124,6 +199,50 @@ rule claimTokenDebtSatisfy(env e, address token, uint256 amount) {
     satisfy tokenT.balanceOf(e.msg.sender) > bal0;
 }
 
+/// A claim lowers the caller's debt in that token by exactly the amount claimed (all of it for max uint256), and the
+/// total by the same amount; no other user's debt and no other token's debt changes
+rule claimTokenDebtExact(env e, address token, uint256 amount, address otherToken, address otherUser) {
+    require otherToken != token || otherUser != e.msg.sender;
+    mathint owed0 = tokenDebt(token, e.msg.sender);
+    mathint total0 = totalTokenDebt(token);
+    uint256 otherDebt0 = tokenDebt(otherToken, otherUser);
+    uint256 otherTotal0 = totalTokenDebt(otherToken);
+    claimTokenDebt(e, token, amount);
+    mathint claimed = amount == max_uint256 ? owed0 : to_mathint(amount);
+    assert tokenDebt(token, e.msg.sender) == owed0 - claimed;
+    assert totalTokenDebt(token) == total0 - claimed;
+    assert tokenDebt(otherToken, otherUser) == otherDebt0;
+    assert otherToken != token => totalTokenDebt(otherToken) == otherTotal0;
+}
+
+rule claimTokenDebtPartialSatisfy(env e, address token, uint256 amount) {
+    require amount > 0 && amount < tokenDebt(token, e.msg.sender);
+    claimTokenDebt(e, token, amount);
+    satisfy tokenDebt(token, e.msg.sender) > 0;
+}
+
+/// Only a claim lowers a user's debt: every other call leaves it equal or higher
+rule otherCallsNeverLowerTokenDebt(env e, method f, calldataarg args, address token, address user) filtered {
+    f -> !f.isView && f.selector != sig:claimTokenDebt(address, uint256).selector
+} {
+    uint256 debt0 = tokenDebt(token, user);
+    f(e, args);
+    assert tokenDebt(token, user) >= debt0;
+}
+
+rule otherCallsRaiseTokenDebtSatisfy(env e, method f, calldataarg args, address token, address user) filtered {
+    f -> f.selector == sig:placeBid(address, uint256, uint256).selector ||
+        f.selector == sig:closeAuction(address).selector
+} {
+    uint256 debt0 = tokenDebt(token, user);
+    f(e, args);
+    satisfy tokenDebt(token, user) > debt0;
+}
+
+/// The total debt in a token is the sum of what is owed to each user in it
+invariant totalTokenDebtIsSum(address token)
+    to_mathint(totalTokenDebt(token)) == sumTokenDebtG[token];
+
 /// Every other call moves no token, adds no debt and changes no bid
 rule otherCallsMoveNoTokens(env e, method f, calldataarg args, address c) filtered {
     f -> !f.isView && notInitializer(f) && !isPoolCall(f) &&
@@ -131,13 +250,16 @@ rule otherCallsMoveNoTokens(env e, method f, calldataarg args, address c) filter
 } {
     solvencySetup(e, c);
     uint256 t0 = tokenT.balanceOf(currentContract);
+    uint256 t20 = tokenT2.balanceOf(currentContract);
     uint256 b0 = tokenB.balanceOf(currentContract);
     uint256 dt0 = totalTokenDebt(tokenT);
+    uint256 dt20 = totalTokenDebt(tokenT2);
     uint256 db0 = totalTokenDebt(tokenB);
     mathint live0 = liveBids(c);
     f(e, args);
-    assert tokenT.balanceOf(currentContract) == t0 && tokenB.balanceOf(currentContract) == b0;
-    assert totalTokenDebt(tokenT) == dt0 && totalTokenDebt(tokenB) == db0;
+    assert tokenT.balanceOf(currentContract) == t0 && tokenT2.balanceOf(currentContract) == t20 &&
+        tokenB.balanceOf(currentContract) == b0;
+    assert totalTokenDebt(tokenT) == dt0 && totalTokenDebt(tokenT2) == dt20 && totalTokenDebt(tokenB) == db0;
     assert liveBids(c) == live0;
 }
 
@@ -215,11 +337,15 @@ rule outbidBidderGetsExactRefund(env e, address c, uint256 bps, uint256 start) {
     solvencySetup(e, c);
     address outbid = highestBidder(c);
     require outbid != 0 && outbid != e.msg.sender;
-    mathint owed = liveBids(c);
+    mathint owedT = liveBidAt(c, 0);
+    mathint owedT2 = liveBidAt(c, 1);
     mathint bal0 = tokenT.balanceOf(outbid);
     mathint debt0 = tokenDebt(tokenT, outbid);
+    mathint bal20 = tokenT2.balanceOf(outbid);
+    mathint debt20 = tokenDebt(tokenT2, outbid);
     placeBid(e, c, bps, start);
-    assert tokenT.balanceOf(outbid) - bal0 + tokenDebt(tokenT, outbid) - debt0 == owed;
+    assert tokenT.balanceOf(outbid) - bal0 + tokenDebt(tokenT, outbid) - debt0 == owedT;
+    assert tokenT2.balanceOf(outbid) - bal20 + tokenDebt(tokenT2, outbid) - debt20 == owedT2;
 }
 
 rule outbidRefundPaidSatisfy(env e, address c, uint256 bps, uint256 start) {
@@ -238,6 +364,15 @@ rule outbidRefundAsDebtSatisfy(env e, address c, uint256 bps, uint256 start) {
     uint256 debt0 = tokenDebt(tokenT, outbid);
     placeBid(e, c, bps, start);
     satisfy tokenDebt(tokenT, outbid) > debt0;
+}
+
+rule outbidRefundSecondTokenSatisfy(env e, address c, uint256 bps, uint256 start) {
+    solvencySetup(e, c);
+    address outbid = highestBidder(c);
+    require outbid != 0 && outbid != e.msg.sender;
+    mathint got0 = tokenT2.balanceOf(outbid) + tokenDebt(tokenT2, outbid);
+    placeBid(e, c, bps, start);
+    satisfy tokenT2.balanceOf(outbid) + tokenDebt(tokenT2, outbid) > got0;
 }
 
 // ---------------------------------------------------------------- payments to markets
@@ -302,20 +437,20 @@ rule liveBidsStayWithinDebt(env e, method f, calldataarg args, address c) filter
     assert bidsWithinDebt(c);
 }
 
-/// Closing pays each market exactly its bid and reports exactly that as recovered, which is at most the bad debt the
-/// auction recorded for it
-rule closePaysMarketsAtMostTheirBadDebt(env e, address c) {
+/// Closing pays each market (index `i`) exactly its bid in its own underlying and reports exactly that as recovered,
+/// which is at most the bad debt the auction recorded for it
+rule closePaysMarketsAtMostTheirBadDebt(env e, address c, uint256 i) {
     solvencySetup(e, c);
     require bidsWithinDebt(c); // proved by liveBidsStayWithinDebt
-    require auctionMarketsLength(c) >= 1;
-    address m = auctionMarketAt(c, 0);
+    require i < auctionMarketsLength(c);
+    address m = auctionMarketAt(c, i);
     require recoveredG[m] == 0;
     uint256 bid = bidAmountOf(c, m);
     uint256 debt = marketDebtOf(c, m);
-    mathint bal0 = tokenT.balanceOf(m);
+    mathint bal0 = marketTokenBalance(i, m);
     closeAuction(e, c);
     assert recoveredG[m] == to_mathint(bid);
-    assert tokenT.balanceOf(m) - bal0 == to_mathint(bid);
+    assert marketTokenBalance(i, m) - bal0 == to_mathint(bid);
     assert recoveredG[m] <= to_mathint(debt);
 }
 
@@ -326,6 +461,16 @@ rule closePaysMarketsSatisfy(env e, address c) {
     require recoveredG[m] == 0;
     closeAuction(e, c);
     satisfy recoveredG[m] > 0;
+}
+
+rule closePaysSecondMarketSatisfy(env e, address c) {
+    solvencySetup(e, c);
+    require auctionMarketsLength(c) == 2;
+    address m = auctionMarketAt(c, 1);
+    require recoveredG[m] == 0;
+    mathint bal0 = tokenT2.balanceOf(m);
+    closeAuction(e, c);
+    satisfy recoveredG[m] > 0 && tokenT2.balanceOf(m) > bal0;
 }
 
 // ---------------------------------------------------------------- access control
