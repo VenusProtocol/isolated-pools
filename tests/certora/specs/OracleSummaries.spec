@@ -6,7 +6,9 @@
  *   pushed in this call is recorded, so rules can check the refresh came first.
  * - `updatePrice` (ResilientOracle) and `updateProtectionState` (deviation bounded oracle): change no state the
  *   specs read. Each may revert, read from a ghost, because a real oracle update can fail and that failure blocks
- *   the action calling it. The call is recorded so rules can check a refresh happened.
+ *   the action calling it. The call is recorded so rules can check a refresh happened. The real protection update
+ *   can move a market's bounded prices, so on spoke pools the rules hold only for bounded prices that the call
+ *   does not move.
  * - `getBoundedPricesView` (spoke pools only): a collateral price and a debt price per market, any values. A read
  *   made before the market's protection state was updated in this call is recorded the same way.
  */

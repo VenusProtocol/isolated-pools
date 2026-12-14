@@ -426,26 +426,99 @@ rule repayExactSatisfy(env e, address borrower, uint256 amount, bool behalf) {
     satisfy borrowBalanceStored(borrower) < debt0 && (behalf => borrower != e.msg.sender);
 }
 
+/// `borrow` and `borrowBehalf` raise the borrower's debt and the total borrows by exactly the amount, and the market
+/// pays exactly that amount out of its cash to the caller (the receiver in both). The caller gets at most the
+/// amount, since a fee-on-transfer token takes its fee on the way. No other account's debt or vTokens change.
+rule borrowExact(env e, address borrower, uint256 amount, bool behalf, address other) {
+    requireOutsideCaller(e);
+    requireAccrued(e);
+    if (!behalf) {
+        require borrower == e.msg.sender;
+    }
+    require other != borrower;
+    address receiver = e.msg.sender;
+    mathint cash0 = internalCash();
+    mathint bal0 = underlyingBalance();
+    mathint recv0 = underlyingBalanceOf(receiver);
+    mathint debt0 = borrowBalanceStored(borrower);
+    mathint borrows0 = totalBorrows();
+    uint256 otherTokens0 = accountTokensOf(other);
+    uint256 otherPrincipal0 = borrowPrincipalOf(other);
+    if (behalf) {
+        borrowBehalf(e, borrower, amount);
+    } else {
+        borrow(e, amount);
+    }
+    assert borrowBalanceStored(borrower) - debt0 == to_mathint(amount);
+    assert totalBorrows() - borrows0 == to_mathint(amount);
+    assert cash0 - internalCash() == to_mathint(amount);
+    assert bal0 - underlyingBalance() == to_mathint(amount);
+    mathint received = underlyingBalanceOf(receiver) - recv0;
+    assert received >= 0 && received <= to_mathint(amount);
+    assert accountTokensOf(other) == otherTokens0 && borrowPrincipalOf(other) == otherPrincipal0;
+}
+
+rule borrowExactSatisfy(env e, address borrower, uint256 amount, bool behalf) {
+    requireOutsideCaller(e);
+    requireAccrued(e);
+    if (!behalf) {
+        require borrower == e.msg.sender;
+    }
+    address receiver = e.msg.sender;
+    uint256 recv0 = underlyingBalanceOf(receiver);
+    if (behalf) {
+        borrowBehalf(e, borrower, amount);
+    } else {
+        borrow(e, amount);
+    }
+    satisfy underlyingBalanceOf(receiver) > recv0 && (behalf => borrower != e.msg.sender);
+}
+
 /* ---------- protocol cut of a seize ---------- */
 
-/// `seize` sends the protocol cut to the protocol share reserve: floor(rate * protocolTokens / 1e18) of underlying,
-/// where protocolTokens = floor(floor(seizeTokens * share / 1e18) * 1e18 / incentive) (VToken.sol:1294-1298). The
-/// tracked cash and the market's balance drop by the same amount. Standard token only: a fee would cut what arrives.
-rule seizeSendsProtocolCutToReserve(env e, address liquidator, address borrower, uint256 seizeTokens) {
+/// The protocol cut of a seize: protocolTokens = floor(floor(seizeTokens * share / 1e18) * 1e18 / incentive), worth
+/// floor(rate * protocolTokens / 1e18) of underlying (VToken.sol:1294-1298)
+function protocolCutOf(uint256 seizeTokens, uint256 rate, uint256 share, uint256 incentive) returns mathint {
+    mathint protocolTokens = (seizeTokens * share / 10^18) * 10^18 / incentive;
+    return rate * protocolTokens / 10^18;
+}
+
+/// `seize` takes the protocol cut out of the tracked cash and the market's balance, and leaves the reserves alone.
+/// Holds for every token model.
+rule seizeTakesProtocolCutFromCash(env e, address liquidator, address borrower, uint256 seizeTokens) {
     address psr = protocolShareReserve();
     // The protocol share reserve is a separate contract
     require psr != currentContract;
-    uint256 rate = exchangeRateStored();
-    uint256 share = protocolSeizeShareMantissa();
+    uint256 rate = exchangeRateStored(); uint256 share = protocolSeizeShareMantissa();
     uint256 incentive = incentiveG[currentContract];
     mathint cash0 = internalCash();
     mathint bal0 = underlyingBalance();
+    mathint reserves0 = totalReserves();
+    seize(e, liquidator, borrower, seizeTokens);
+    // A seize that went through divided by the incentive, so it is not zero
+    mathint cut = protocolCutOf(seizeTokens, rate, share, incentive);
+    assert cash0 - internalCash() == cut && bal0 - underlyingBalance() == cut;
+    assert to_mathint(totalReserves()) == reserves0;
+}
+
+rule seizeTakesProtocolCutFromCashSatisfy(env e, address liquidator, address borrower, uint256 seizeTokens) {
+    require protocolShareReserve() != currentContract;
+    mathint cash0 = internalCash();
+    seize(e, liquidator, borrower, seizeTokens);
+    satisfy internalCash() < cash0;
+}
+
+/// `seize` sends exactly the protocol cut to the protocol share reserve. Not for fee-on-transfer tokens: a fee cuts
+/// what arrives.
+rule seizeSendsProtocolCutToReserve(env e, address liquidator, address borrower, uint256 seizeTokens) {
+    address psr = protocolShareReserve();
+    require psr != currentContract;
+    uint256 rate = exchangeRateStored(); uint256 share = protocolSeizeShareMantissa();
+    uint256 incentive = incentiveG[currentContract];
     mathint psrBal0 = underlyingBalanceOf(psr);
     seize(e, liquidator, borrower, seizeTokens);
-    mathint protocolTokens = (seizeTokens * share / 10^18) * 10^18 / incentive;
-    mathint protocolAmount = rate * protocolTokens / 10^18;
-    assert underlyingBalanceOf(psr) - psrBal0 == protocolAmount;
-    assert cash0 - internalCash() == protocolAmount && bal0 - underlyingBalance() == protocolAmount;
+    mathint cut = protocolCutOf(seizeTokens, rate, share, incentive);
+    assert underlyingBalanceOf(psr) - psrBal0 == cut;
 }
 
 rule seizeSendsProtocolCutToReserveSatisfy(env e, address liquidator, address borrower, uint256 seizeTokens) {

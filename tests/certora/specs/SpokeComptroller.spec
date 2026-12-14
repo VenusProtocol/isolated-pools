@@ -150,6 +150,16 @@ rule poolIncentiveSetSatisfy(env e, uint256 v) {
 invariant marketIncentiveCoversSeizeShare(address m)
     liquidationIncentives(m) != 0 => to_mathint(liquidationIncentives(m)) >= MANTISSA() + vSeizeShareG[m];
 
+/// A market with its own incentive keeps liquidation threshold x incentive under 100%, so liquidating it lowers the
+/// shortfall. Both setters check the product (`SpokeComptroller.sol:926`, `:1253`).
+invariant marketIncentiveParamsSafe(address m)
+    liquidationIncentives(m) != 0 => marketLT(m) * liquidationIncentives(m) < MANTISSA() * MANTISSA();
+
+rule marketIncentiveParamsSafeSatisfy(env e, address m, uint256 v) {
+    setMarketLiquidationIncentive(e, m, v);
+    satisfy marketLT(m) > 0 && to_mathint(marketLT(m) * v) > MANTISSA() * MANTISSA() / 2;
+}
+
 /// A market on the pool incentive is covered only while its cut stays within the pool floor: lowering the pool
 /// value does not recheck the markets that fall back to it
 rule poolIncentiveBelowMarketCutSatisfy(env e, address m, uint256 v) {
@@ -557,7 +567,8 @@ rule borrowWeightsWithinLiquidationWeightsSatisfy(uint256 rate, uint256 cf, uint
 /// A borrow pushes the spot price and updates the protection state of every market the borrower is in, before it
 /// reads any spot or bounded price of those markets
 rule borrowRefreshesProtection(env e, address vToken, address borrower, uint256 amount) {
-    require assetsLength(borrower) <= 1; // loop bound, room for the market the hook may enter
+    // Loop bound: up to 2 entries after the call, counting the market the hook may enter
+    require assetsLength(borrower) <= 1 || (assetsLength(borrower) == 2 && membership(vToken, borrower));
     requireNothingUpdated(borrower);
     // Nothing is refreshed or read yet at the start of the call, including in the market the hook may enter
     require !priceUpdatedG[vToken] && !protectionUpdatedG[vToken];
@@ -571,6 +582,12 @@ rule borrowRefreshesProtectionSatisfy(env e, address vToken, address borrower, u
     require assetsLength(borrower) == 1;
     preBorrowHook(e, vToken, borrower, amount);
     satisfy assetAt(borrower, 0) != vToken && amount > 0;
+}
+
+rule borrowRefreshesProtectionTwoMarketsSatisfy(env e, address vToken, address borrower, uint256 amount) {
+    require assetsLength(borrower) == 2 && membership(vToken, borrower);
+    preBorrowHook(e, vToken, borrower, amount);
+    satisfy amount > 0;
 }
 
 /// A redeem of a nonzero amount from an entered market does the same for the redeemer. Transfers run the same check.

@@ -2,7 +2,7 @@ import "ComptrollerHelpers.spec";
 
 /*
  * Risk parameter bounds and access control of the pool Comptroller. Runs unchanged on the plain Comptroller and on
- * the SpokeComptroller. Rules that call a function only one of them has (`optional` in ComptrollerHelpers.spec) are skipped on the other.
+ * the SpokeComptroller. Rules that call a function only one of them has (`optional` in ComptrollerHelpers.spec) run on that one.
  *
  * The bounds are stated for every market slot, listed or not: `supportMarket` resets the factors to 0 and
  * `unlistMarket` keeps them, so the stronger form is the inductive one.

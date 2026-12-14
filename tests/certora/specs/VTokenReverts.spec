@@ -492,7 +492,8 @@ function requireRepayAllowed(env e, address borrower, uint256 amount, bool behal
         borrowInterestIndexOf(borrower) != 0 && borrowInterestIndexOf(borrower) <= borrowIndex();
     require to_mathint(borrowPrincipalOf(borrower)) < BOUND();
     uint256 debt = borrowBalanceStored(borrower);
-    // Real-world bound: one account's debt is part of the market's total borrows
+    // Assumed: rounding can leave one account's debt 1 wei above total borrows, and a full repay
+    // then underflows at VToken.sol:1135 (known Low). Rules using this cover every other case.
     require debt <= totalBorrows();
     mathint due = amount < debt ? amount : debt;
     require !cannotPay(s, due);
@@ -538,8 +539,124 @@ rule liquidateFailsAsDocumentedSatisfy(env e, address borrower, uint256 amount, 
     satisfy !lastReverted;
 }
 
+/// Outside the documented liquidation failures, with this market as its own collateral (a seize on another market is
+/// summarized in this setup), on a market where no amount can overflow. Returns the amount repaid.
+function requireLiquidateAllowed(env e, address borrower, uint256 amount, address collateral) returns mathint {
+    requireAccrued(e);
+    requireNoMathError();
+    requireOutsideCaller(e);
+    address s = e.msg.sender;
+    require collateral == currentContract;
+    require notEntered() && e.msg.value == 0;
+    require !hookRevertsG[4] && !hookRevertsG[11] && !hookRevertsG[3] && !hookRevertsG[10];
+    require !hookRevertsG[5] && !hookRevertsG[12];
+    require borrower != s && amount != 0 && amount != max_uint256;
+
+    // Repay part, as `repaySucceedsOtherwise`
+    // Backed by `interestIndexValid` and `requireInitialized` (VTokenAccounting.spec)
+    require borrowPrincipalOf(borrower) != 0 =>
+        borrowInterestIndexOf(borrower) != 0 && borrowInterestIndexOf(borrower) <= borrowIndex();
+    require to_mathint(borrowPrincipalOf(borrower)) < BOUND();
+    uint256 debt = borrowBalanceStored(borrower);
+    // Assumed: see `requireRepayAllowed`
+    require debt <= totalBorrows();
+    mathint due = amount < debt ? amount : debt;
+    require !cannotPay(s, due);
+
+    // Seize amount as the Comptroller computes it (`seizeTokensCVL`): a zero price or an overflow reverts there.
+    // The repay keeps cash + borrows, so the exchange rate is the same during the seize.
+    uint256 rate = exchangeRateStored();
+    uint256 price = spotPriceG[currentContract];
+    uint256 incentive = incentiveG[currentContract];
+    mathint numerator = due * incentive * price;
+    mathint denominator = price * rate;
+    require price != 0 && numerator <= max_uint256 && denominator <= max_uint256;
+    mathint seized = numerator / denominator;
+    require seized <= to_mathint(accountTokensOf(borrower));
+
+    // Seize part, as `seizeNotRejectedByReserve` (VTokenPSR.spec)
+    // `setProtocolSeizeShare` keeps share + 1e18 <= incentive (VToken.sol:475)
+    uint256 share = protocolSeizeShareMantissa();
+    require share + 10^18 <= to_mathint(incentive) && to_mathint(incentive) < BOUND();
+    // Backed by `totalSupplyIsSumOfBalances` (VTokenAccounting.spec): two balances together are at most the supply
+    require accountTokensOf(borrower) + accountTokensOf(s) <= to_mathint(totalSupply());
+    // The protocol cut, as `_seize` computes it (VToken.sol:1294-1298), fits in the tracked cash after the repay
+    mathint protocolTokens = (seized * share / 10^18) * 10^18 / incentive;
+    mathint protocolAmount = rate * protocolTokens / 10^18;
+    require protocolAmount <= internalCash() + due;
+    require to_mathint(token.balanceOf(protocolShareReserve())) < BOUND();
+    return due;
+}
+
+// `liquidateBorrow` with this market as collateral succeeds outside the documented conditions, split into four
+// cases that together cover every input: partial or full repay, with or without the protocol cut.
+
+rule liquidateBorrowSucceedsPartialNoCut(env e, address borrower, uint256 amount, address collateral) {
+    mathint due = requireLiquidateAllowed(e, borrower, amount, collateral);
+    require amount < borrowBalanceStored(borrower);
+    require protocolSeizeShareMantissa() == 0;
+    liquidateBorrow@withrevert(e, borrower, amount, collateral);
+    assert !lastReverted;
+}
+
+rule liquidateBorrowSucceedsPartialNoCutSatisfy(env e, address borrower, uint256 amount, address collateral) {
+    mathint due = requireLiquidateAllowed(e, borrower, amount, collateral);
+    require amount < borrowBalanceStored(borrower);
+    require protocolSeizeShareMantissa() == 0;
+    liquidateBorrow@withrevert(e, borrower, amount, collateral);
+    satisfy !lastReverted && due > 0;
+}
+
+rule liquidateBorrowSucceedsPartialWithCut(env e, address borrower, uint256 amount, address collateral) {
+    mathint due = requireLiquidateAllowed(e, borrower, amount, collateral);
+    require amount < borrowBalanceStored(borrower);
+    require protocolSeizeShareMantissa() > 0;
+    liquidateBorrow@withrevert(e, borrower, amount, collateral);
+    assert !lastReverted;
+}
+
+rule liquidateBorrowSucceedsPartialWithCutSatisfy(env e, address borrower, uint256 amount, address collateral) {
+    mathint due = requireLiquidateAllowed(e, borrower, amount, collateral);
+    require amount < borrowBalanceStored(borrower);
+    require protocolSeizeShareMantissa() > 0;
+    liquidateBorrow@withrevert(e, borrower, amount, collateral);
+    satisfy !lastReverted && due > 0;
+}
+
+rule liquidateBorrowSucceedsFullNoCut(env e, address borrower, uint256 amount, address collateral) {
+    mathint due = requireLiquidateAllowed(e, borrower, amount, collateral);
+    require amount >= borrowBalanceStored(borrower);
+    require protocolSeizeShareMantissa() == 0;
+    liquidateBorrow@withrevert(e, borrower, amount, collateral);
+    assert !lastReverted;
+}
+
+rule liquidateBorrowSucceedsFullNoCutSatisfy(env e, address borrower, uint256 amount, address collateral) {
+    mathint due = requireLiquidateAllowed(e, borrower, amount, collateral);
+    require amount >= borrowBalanceStored(borrower);
+    require protocolSeizeShareMantissa() == 0;
+    liquidateBorrow@withrevert(e, borrower, amount, collateral);
+    satisfy !lastReverted && due > 0;
+}
+
+rule liquidateBorrowSucceedsFullWithCut(env e, address borrower, uint256 amount, address collateral) {
+    mathint due = requireLiquidateAllowed(e, borrower, amount, collateral);
+    require amount >= borrowBalanceStored(borrower);
+    require protocolSeizeShareMantissa() > 0;
+    liquidateBorrow@withrevert(e, borrower, amount, collateral);
+    assert !lastReverted;
+}
+
+rule liquidateBorrowSucceedsFullWithCutSatisfy(env e, address borrower, uint256 amount, address collateral) {
+    mathint due = requireLiquidateAllowed(e, borrower, amount, collateral);
+    require amount >= borrowBalanceStored(borrower);
+    require protocolSeizeShareMantissa() > 0;
+    liquidateBorrow@withrevert(e, borrower, amount, collateral);
+    satisfy !lastReverted && due > 0;
+}
+
 /// `seize` reverts when the liquidator is the borrower, the Comptroller rejects, the guard is held, value is sent,
-/// or the borrower lacks the vTokens
+/// or the borrower lacks the vTokens. That it succeeds otherwise is `seizeNotRejectedByReserve` (VTokenPSR.spec).
 rule seizeFailsAsDocumented(env e, address liquidator, address borrower, uint256 tokens) {
     bool documented = liquidator == borrower || hookRevertsG[5] || hookRevertsG[12] || !notEntered() ||
         e.msg.value != 0 || tokens > accountTokensOf(borrower);
@@ -598,6 +715,24 @@ rule transferSucceedsOtherwise(env e, address dst, uint256 amount) {
 rule transferSucceedsOtherwiseSatisfy(env e, address dst, uint256 amount) {
     require e.msg.sender != dst && amount <= accountTokensOf(e.msg.sender);
     transfer@withrevert(e, dst, amount);
+    satisfy !lastReverted && amount > 0;
+}
+
+/// `transferFrom` by a spender succeeds outside the documented conditions
+rule transferFromSucceedsOtherwise(env e, address src, address dst, uint256 amount) {
+    address s = e.msg.sender;
+    require !hookRevertsG[6] && !hookRevertsG[13] && notEntered() && e.msg.value == 0;
+    require src != dst && amount <= accountTokensOf(src);
+    require s == src || allowance(src, s) >= amount;
+    // Backed by `totalSupplyIsSumOfBalances`: two balances together are at most the supply
+    require accountTokensOf(src) + accountTokensOf(dst) <= to_mathint(totalSupply());
+    transferFrom@withrevert(e, src, dst, amount);
+    assert !lastReverted;
+}
+
+rule transferFromSucceedsOtherwiseSatisfy(env e, address src, address dst, uint256 amount) {
+    require e.msg.sender != src && src != dst && amount <= accountTokensOf(src);
+    transferFrom@withrevert(e, src, dst, amount);
     satisfy !lastReverted && amount > 0;
 }
 
@@ -733,7 +868,8 @@ function requireHealAllowed(env e, address payer, address borrower, uint256 amou
         borrowInterestIndexOf(borrower) != 0 && borrowInterestIndexOf(borrower) <= borrowIndex();
     require to_mathint(borrowPrincipalOf(borrower)) < BOUND();
     uint256 debt = borrowBalanceStored(borrower);
-    // Real-world bound: one account's debt is part of the market's total borrows
+    // Assumed: rounding can leave one account's debt 1 wei above total borrows, and healing it
+    // underflows at VToken.sol:572 or :587 (known Low). Rules using this cover every other case.
     require debt <= totalBorrows();
     require amount <= debt;
 }

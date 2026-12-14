@@ -20,8 +20,8 @@
  *   against the allowance, and mints `amount * 1e18 / exchangeRate` vTokens to `minter`, the formula of
  *   `VToken._mintFresh` (VToken.sol:937). It may revert from `mintRevertsG` for the failures the ghosts do not
  *   model (comptroller `preMintHook`: paused, supply cap; accrual). Interest accrual is proved in the VToken specs.
- * - Access Control Manager: `aclAllowedG[caller]`. The signature string is not modelled; each access rule calls one
- *   function, so one answer per caller is enough.
+ * - Access Control Manager: `aclAllowedG[caller]`. The signature string is not modelled: CVL cannot take a string, so
+ *   `scripts/check_acl_strings.py` checks that each string names its own function.
  */
 
 methods {

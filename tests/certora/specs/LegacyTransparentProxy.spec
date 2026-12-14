@@ -7,8 +7,7 @@
  * The fallback, and a non-admin call to an admin function (which falls through to it), run the implementation's
  * code by `delegatecall` in this storage. The unresolved summary below makes that call change nothing here: no
  * implementation behind these proxies (PoolRegistry, Shortfall, RewardsDistributor) writes the EIP-1967 slots. That
- * is read from the code, not proved. The same summary covers the setup call in `upgradeToAndCall`.
- * The fallback itself is left out of the parametric rules.
+ * is read from the code. The same summary covers the setup call in `upgradeToAndCall`.
  */
 
 methods {

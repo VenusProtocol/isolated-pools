@@ -21,7 +21,8 @@ import "OracleSummaries.spec";
  *   settings, not computed values.
  * - The rate model returns any borrow rate (ghost `borrowRateG`); `accrueInterest` itself enforces the cap.
  * - The Access Control Manager answers from `aclAllowedG[caller]`, so access rules see both outcomes. The signature
- *   string is not modelled; each access rule calls one function, so one answer per caller is enough.
+ *   string is not modelled: CVL cannot take a string, so `scripts/check_acl_strings.py` checks that each string
+ *   names its own function.
  * - Any other unresolved call (another market: `accrueInterest`, `accrualBlockNumber`, `balanceOf`, `seize`) changes
  *   nothing this market or its underlying holds. Such a call cannot write this market's storage or move its tokens.
  */

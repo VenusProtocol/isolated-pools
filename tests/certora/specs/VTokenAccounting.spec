@@ -90,6 +90,33 @@ rule borrowIndexNeverDecreasesSatisfy(env e) {
     satisfy before >= 10^18 && borrowIndex() > before;
 }
 
+/// Accrual grows the borrow index and total borrows by the same interest factor, rate x blocks, as
+/// `VToken.sol:866-874` computes it. Debt per account is principal x index / saved index, so a wrong index breaks it.
+rule accrualIndexAndBorrowsExact(env e) {
+    requireOutsideCaller(e);
+    require !isTimeBased();
+    uint256 block0 = accrualBlockNumber();
+    require block0 < e.block.number;
+    uint256 index0 = borrowIndex();
+    uint256 borrows0 = totalBorrows();
+    mathint rate = borrowRateG(internalCash(), borrows0, totalReserves(), badDebt());
+
+    accrueInterest(e);
+
+    mathint factor = rate * (e.block.number - block0);
+    assert to_mathint(borrowIndex()) == index0 + factor * index0 / 10^18;
+    assert to_mathint(totalBorrows()) == borrows0 + factor * borrows0 / 10^18;
+    assert to_mathint(accrualBlockNumber()) == to_mathint(e.block.number);
+}
+
+rule accrualIndexAndBorrowsExactSatisfy(env e) {
+    require !isTimeBased();
+    require accrualBlockNumber() < e.block.number;
+    uint256 index0 = borrowIndex();
+    accrueInterest(e);
+    satisfy index0 >= 10^18 && borrowIndex() > index0 && totalBorrows() > 0;
+}
+
 /// Every borrower with debt has a saved index that is at least 1e18 (a copy of the market index, which is) and not
 /// above the market index
 invariant interestIndexValid(address a)

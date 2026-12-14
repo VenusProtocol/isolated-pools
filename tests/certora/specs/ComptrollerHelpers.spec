@@ -78,7 +78,7 @@ definition isOwnerFn(method f) returns bool =
     f.selector == sig:transferOwnership(address).selector ||
     f.selector == sig:renounceOwnership().selector;
 
-/// Every function with a restricted caller. `initialize` is left out: the constructor disables initializers.
+/// Every function with a restricted caller, other than `initialize`, which the constructor disables.
 definition isAdminFn(method f) returns bool =
     isAclFn(f) || isOwnerFn(f) ||
     f.selector == sig:supportMarket(address).selector ||

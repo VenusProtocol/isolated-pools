@@ -22,8 +22,8 @@ import "OracleSummaries.spec";
  *   market and side; a settlement is recorded per distributor, market, account and side, only once that side's index
  *   was updated in this call. So rules can check each distributor settled the right side before a balance changed.
  *   `initializeMarket` records nothing. They change no Comptroller storage.
- * - Access Control Manager: `aclAllowedG[caller]`. The signature string is not modelled; each access rule calls one
- *   function, so one answer per caller is enough.
+ * - Access Control Manager: `aclAllowedG[caller]`. The signature string is not modelled: CVL cannot take a string, so
+ *   `scripts/check_acl_strings.py` checks that each string names its own function.
  * - Oracle: see `OracleSummaries.spec`.
  */
 
@@ -190,9 +190,19 @@ function seizeCVL(address collateral, address seizer, address liquidator, addres
     if (vTokensG[collateral][liquidator] + liquidatorTokens > max_uint256) {
         revert("seize overflow");
     }
+    // The protocol's cut burns `protocolTokens` and sends out `rate * protocolTokens / 1e18` rounded down, so the
+    // rate can rise by that rounding but not fall: rate' * left <= rate * left + supply + 1e18, `left` the supply
+    // after the burn. With no supply left no account holds the token, so the rate moves no balance and is kept.
+    mathint left = vTotalSupplyG[collateral] - protocolTokens;
+    if (left > 0) {
+        uint256 newRate;
+        require newRate >= vRateG[collateral];
+        require newRate * left <= vRateG[collateral] * left + vTotalSupplyG[collateral] + 10^18;
+        vRateG[collateral] = newRate;
+    }
     vTokensG[collateral][borrower] = assert_uint256(vTokensG[collateral][borrower] - tokens);
     vTokensG[collateral][liquidator] = assert_uint256(vTokensG[collateral][liquidator] + liquidatorTokens);
-    vTotalSupplyG[collateral] = assert_uint256(vTotalSupplyG[collateral] - protocolTokens);
+    vTotalSupplyG[collateral] = assert_uint256(left);
     seizedFromG[collateral][borrower] = seizedFromG[collateral][borrower] + tokens;
 
     seizeVerify(eHook, collateral, seizer, liquidator, borrower, tokens);

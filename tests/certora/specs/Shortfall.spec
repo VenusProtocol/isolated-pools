@@ -215,6 +215,36 @@ rule claimTokenDebtExact(env e, address token, uint256 amount, address otherToke
     assert otherToken != token => totalTokenDebt(otherToken) == otherTotal0;
 }
 
+/// A claim sends the claimed tokens to the caller and to no one else (standard token models, no fee on transfer)
+rule claimTokenDebtPaysCaller(env e, uint256 amount, bool base, address other) {
+    callerSetup(e);
+    require other != e.msg.sender && other != currentContract;
+    address tokenBAddr = tokenB;
+    address tokenTAddr = tokenT;
+    address token = base ? tokenBAddr : tokenTAddr;
+    mathint owed0 = tokenDebt(token, e.msg.sender);
+    mathint claimed = amount == max_uint256 ? owed0 : to_mathint(amount);
+    mathint caller0 = base ? tokenB.balanceOf(e.msg.sender) : tokenT.balanceOf(e.msg.sender);
+    mathint self0 = base ? tokenB.balanceOf(currentContract) : tokenT.balanceOf(currentContract);
+    mathint other0 = base ? tokenB.balanceOf(other) : tokenT.balanceOf(other);
+    claimTokenDebt(e, token, amount);
+    mathint caller1 = base ? tokenB.balanceOf(e.msg.sender) : tokenT.balanceOf(e.msg.sender);
+    mathint self1 = base ? tokenB.balanceOf(currentContract) : tokenT.balanceOf(currentContract);
+    mathint other1 = base ? tokenB.balanceOf(other) : tokenT.balanceOf(other);
+    assert caller1 == caller0 + claimed;
+    assert self1 == self0 - claimed;
+    assert other1 == other0;
+}
+
+rule claimTokenDebtPaysCallerSatisfy(env e, uint256 amount, bool base) {
+    callerSetup(e);
+    address tokenBAddr = tokenB;
+    address tokenTAddr = tokenT;
+    address token = base ? tokenBAddr : tokenTAddr;
+    claimTokenDebt(e, token, amount);
+    satisfy base && amount > 0;
+}
+
 rule claimTokenDebtPartialSatisfy(env e, address token, uint256 amount) {
     require amount > 0 && amount < tokenDebt(token, e.msg.sender);
     claimTokenDebt(e, token, amount);
@@ -399,6 +429,34 @@ rule startRecordsMarketBadDebt(env e, address c) {
 rule startRecordsMarketBadDebtSatisfy(env e, address c) {
     startAuction(e, c);
     satisfy auctionMarketsLength(c) >= 1 && marketDebtOf(c, auctionMarketAt(c, 0)) > 0;
+}
+
+/// The risk fund share an auction offers is exact (`Shortfall.sol:447-465`): the pool's bad debt in USD plus the
+/// incentive, capped at the risk fund's USD value. When the cap applies the auction is large pool debt, otherwise
+/// it is large risk fund.
+rule startSeizesRiskFundExact(env e, address c) {
+    startAuction(e, c);
+    uint256 n = auctionMarketsLength(c);
+    address m0 = auctionMarketAt(c, 0);
+    address m1 = auctionMarketAt(c, 1);
+    mathint debt0 = n >= 1 ? spotPriceG[m0] * marketDebtOf(c, m0) / 10^18 : 0;
+    mathint debt1 = n >= 2 ? spotPriceG[m1] * marketDebtOf(c, m1) / 10^18 : 0;
+    mathint badDebt = debt0 + debt1;
+    mathint owed = badDebt + badDebt * incentiveBps() / MAX_BPS();
+    mathint fund = assetPriceG[tokenB] * poolReservesG[c] / 10^18;
+    bool capped = owed >= fund;
+    assert to_mathint(seizedRiskFund(c)) == (capped ? fund : owed);
+    assert auctionType(c) == (capped ? LARGE_POOL_DEBT() : LARGE_RISK_FUND());
+}
+
+rule startSeizesRiskFundCappedSatisfy(env e, address c) {
+    startAuction(e, c);
+    satisfy auctionType(c) == LARGE_POOL_DEBT() && seizedRiskFund(c) > 0;
+}
+
+rule startSeizesRiskFundUncappedSatisfy(env e, address c) {
+    startAuction(e, c);
+    satisfy auctionType(c) == LARGE_RISK_FUND() && auctionMarketsLength(c) == 2;
 }
 
 /// A bid holds exactly its share of each market's bad debt: bps of it (large pool debt) or all of it (large risk

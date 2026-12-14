@@ -7,7 +7,8 @@ import "OracleSummaries.spec";
  *   market at index 1 has `tokenT2` (MarketToken2), and the risk fund's base asset is `tokenB` (BaseAssetToken). All
  *   three are real token code at distinct addresses (separate contracts in the scene), so balances move exactly as
  *   transfers say. No fee on transfer: the exact-amount rules assume the token delivers what is asked. Calls on a
- *   token address go to one of the three models.
+ *   token address go to one of the three models. The base asset is never also a market's underlying here, so the
+ *   solvency rules do not cover a pool where it is (on mainnet, USDT can be both).
  * - Pool registry `getPoolByComptroller`: returns the pool of a registered comptroller, else an empty pool.
  * - Comptroller: `getAllMarkets` returns up to 2 distinct markets (loop_iter 2); `oracle` reads a ghost.
  * - Market: `badDebt` reads a ghost. `badDebtRecovered` applies `VToken.badDebtRecovered`: reverts unless this
@@ -17,8 +18,8 @@ import "OracleSummaries.spec";
  * - Risk fund: `convertibleBaseAsset` is `tokenB`. `transferReserveForAuction` applies `RiskFundV2`: reverts if this
  *   Shortfall is not its shortfall or the pool reserve is short, then sends exactly `amount` of `tokenB` from the
  *   risk fund to this Shortfall and returns `amount`.
- * - Access Control Manager: `aclAllowedG[caller]`. The signature string is not modelled; each access rule calls one
- *   function, so one answer per caller is enough.
+ * - Access Control Manager: `aclAllowedG[caller]`. The signature string is not modelled: CVL cannot take a string, so
+ *   `scripts/check_acl_strings.py` checks that each string names its own function.
  */
 
 using ERC20Standard as tokenT;

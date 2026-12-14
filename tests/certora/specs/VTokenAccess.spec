@@ -180,3 +180,31 @@ rule behalfSatisfy(env e, method f, address account, uint256 amount) filtered {
     }
     satisfy !lastReverted && account != e.msg.sender && amount > 0;
 }
+
+/// Liquidation paths, gated by the Comptroller and checked in their own rules
+definition isLiquidationPath(method f) returns bool =
+    f.selector == sig:seize(address, address, uint256).selector ||
+    f.selector == sig:liquidateBorrow(address, uint256, address).selector ||
+    f.selector == sig:forceLiquidateBorrow(address, address, uint256, address, bool).selector;
+
+/// Outside liquidation, another caller lowers an account's vTokens only with that account's consent: an approved
+/// delegate, an unlimited allowance, or an allowance that falls by at least the amount taken
+rule balanceFallsOnlyWithConsent(env e, method f, calldataarg args, address a) filtered {
+    f -> !f.isView && f.contract == currentContract && !isLiquidationPath(f) && !isInitialize(f)
+} {
+    address s = e.msg.sender;
+    require a != s;
+    mathint bal0 = accountTokensOf(a);
+    mathint allow0 = allowance(a, s);
+    bool delegate = approvedDelegateG[a][s];
+    f(e, args);
+    mathint drop = bal0 - accountTokensOf(a);
+    assert drop > 0 => delegate || allow0 == max_uint256 || allow0 - allowance(a, s) >= drop;
+}
+
+rule balanceFallsOnlyWithConsentSatisfy(env e, address a, address dst, uint256 amount) {
+    require a != e.msg.sender && !approvedDelegateG[a][e.msg.sender];
+    uint256 bal0 = accountTokensOf(a);
+    transferFrom(e, a, dst, amount);
+    satisfy accountTokensOf(a) < bal0;
+}

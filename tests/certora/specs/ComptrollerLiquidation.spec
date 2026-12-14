@@ -380,19 +380,25 @@ rule liquidateAccountBlockedWhenPaused(env e, address b, address m, ComptrollerS
 ///   2. `liquidationMovesOnlyRepaidAndSeized`: the liquidation lowers the borrowed debt by the repaid amount R and the
 ///      collateral vTokens by the seize amount S for R, and nothing else these sums read; `seizeTokensMatchFormula`
 ///      gives S.
-///   3. `liquidationShortfallStep`: with that R and S, C falls by at most D's fall + 1.
+///   3. `liquidationShortfallStep`: with that R and S, C falls by at most D's fall + 1 at the rate before the call.
+///      The collateral rate can only rise in step 2, which only raises C after the call.
 /// The list has no duplicates (`membershipMatchesAssets`, ComptrollerPolicy.spec), so each market is one term, and
 /// D - C rises by at most 1.
 
-/// Liquidation threshold weighted collateral value of `a` in `m` at spot (`totalCollateral` term of the liquidation
-/// check, each product rounded down)
-function ltValueOf(address m, address a) returns mathint {
+/// Collateral value of `a` in `m` at spot weighted by `w` (`weightedCollateral` term of the snapshot, each product
+/// rounded down)
+function weightedValueOf(address m, address a, mathint w) returns mathint {
     if (!marketListed(m)) {
         return 0;
     }
     mathint vTokenPrice = (vRateG[m] * spotPriceG[m]) / MANTISSA();
-    mathint weighted = (marketLT(m) * vTokenPrice) / MANTISSA();
+    mathint weighted = (w * vTokenPrice) / MANTISSA();
     return (weighted * vTokensG[m][a]) / MANTISSA();
+}
+
+/// Liquidation threshold weighted collateral value of `a` in `m` at spot (the liquidation check's weight)
+function ltValueOf(address m, address a) returns mathint {
+    return weightedValueOf(m, a, marketLT(m));
 }
 
 /// The liquidation check is the liquidation threshold weighted collateral minus the debt, both at spot, summed over
@@ -418,9 +424,40 @@ rule accountLiquidityMatchesFormulaSatisfy(address a) {
     satisfy shortfall > 0 && vTokensG[assetAt(a, 0)][a] > 0;
 }
 
+/// Plain pool: borrowing power weighs collateral by the collateral factor stored for each market, not by the
+/// liquidation threshold, at spot, summed over the account's list (`Comptroller.sol:1314`, `:1707`)
+rule borrowingPowerMatchesFormula(address a) {
+    require assetsLength(a) <= 2; // loop bound
+    uint256 len = assetsLength(a);
+    mathint c0; mathint c1; mathint d0; mathint d1;
+    if (len > 0) {
+        c0 = weightedValueOf(assetAt(a, 0), a, marketCF(assetAt(a, 0)));
+        d0 = spotDebtOf(assetAt(a, 0), a);
+    } else { c0 = 0; d0 = 0; }
+    if (len > 1) {
+        c1 = weightedValueOf(assetAt(a, 1), a, marketCF(assetAt(a, 1)));
+        d1 = spotDebtOf(assetAt(a, 1), a);
+    } else { c1 = 0; d1 = 0; }
+    mathint coll = c0 + c1;
+    mathint debt = d0 + d1;
+    uint256 err; uint256 liquidity; uint256 shortfall;
+    err, liquidity, shortfall = getBorrowingPower(a);
+    assert coll > debt => to_mathint(liquidity) == coll - debt && shortfall == 0;
+    assert coll <= debt => liquidity == 0 && to_mathint(shortfall) == debt - coll;
+}
+
+rule borrowingPowerMatchesFormulaSatisfy(address a) {
+    require assetsLength(a) == 2;
+    uint256 err; uint256 liquidity; uint256 shortfall;
+    err, liquidity, shortfall = getBorrowingPower(a);
+    satisfy liquidity > 0 && marketCF(assetAt(a, 0)) < marketLT(assetAt(a, 0));
+}
+
 /// A normal liquidation lowers the borrower's debt in `borrowed` by the amount repaid (at most `repay`) and its
-/// vTokens in `collateral` by the seize amount for that repayment. No other balance of the borrower, exchange rate,
-/// liquidation threshold, listing, incentive or list entry changes. Prices are persistent ghosts no hook writes.
+/// vTokens in `collateral` by the seize amount for that repayment, priced at the rates before the call. The
+/// collateral's exchange rate can only rise (the protocol's cut leaves rounded down); no other balance of the
+/// borrower, exchange rate, liquidation threshold, listing, incentive or list entry changes. Prices are persistent
+/// ghosts no hook writes.
 rule liquidationMovesOnlyRepaidAndSeized(address borrowed, address collateral, address liquidator, address borrower,
     uint256 repay, address m) {
     uint256 len = assetsLength(borrower);
@@ -435,23 +472,28 @@ rule liquidationMovesOnlyRepaidAndSeized(address borrowed, address collateral, a
     uint256 lt = marketLT(m);
     bool listed = marketListed(m);
     uint256 incentive = incentiveFor(collateral);
+    storage before = lastStorage;
 
     forceLiquidateCVL(borrowed, liquidator, borrower, repay, collateral, false);
 
     mathint repaid = borrows0 - vBorrowsG[borrowed][borrower];
     assert repaid >= 0 && repaid <= to_mathint(repay);
-    env eView;
-    require eView.msg.value == 0;
-    uint256 err; uint256 seize;
-    err, seize = liquidateCalculateSeizeTokens(eView, borrowed, collateral, assert_uint256(repaid));
-    assert tokens0 - vTokensG[collateral][borrower] == to_mathint(seize);
+    mathint tokens1 = vTokensG[collateral][borrower];
     assert m != borrowed => vBorrowsG[m][borrower] == mBorrows;
     assert m != collateral => vTokensG[m][borrower] == mTokens;
-    assert vRateG[m] == rate && marketLT(m) == lt && marketListed(m) == listed;
+    assert m != collateral => vRateG[m] == rate;
+    assert m == collateral && vTotalSupplyG[collateral] > 0 => vRateG[m] >= rate;
+    assert marketLT(m) == lt && marketListed(m) == listed;
     assert incentiveFor(collateral) == incentive;
     assert assetsLength(borrower) == len;
     assert len > 0 => assetAt(borrower, 0) == a0;
     assert len > 1 => assetAt(borrower, 1) == a1;
+    // The seize amount is computed before the seize moves the rate, so read it on the state before the call
+    env eView;
+    require eView.msg.value == 0;
+    uint256 err; uint256 seize;
+    err, seize = liquidateCalculateSeizeTokens(eView, borrowed, collateral, assert_uint256(repaid)) at before;
+    assert tokens0 - tokens1 == to_mathint(seize);
 }
 
 rule liquidationMovesOnlyRepaidAndSeizedSatisfy(address borrowed, address collateral, address liquidator,

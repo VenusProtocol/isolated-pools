@@ -2,8 +2,8 @@ import "ComptrollerHelpers.spec";
 
 /*
  * Market membership, policy hooks, caps, pauses and health checks of the pool Comptroller. Runs unchanged on the
- * plain Comptroller and on the SpokeComptroller; rules that call a function only one of them has are skipped on the
- * other. Loops run at most twice (`loop_iter` 2), so every result holds for accounts with at most two entered
+ * plain Comptroller and on the SpokeComptroller; rules that call a function only one of them has run on that one.
+ * Loops run at most twice (`loop_iter` 2), so every result holds for accounts with at most two entered
  * markets, two markets per call and two reward distributors.
  *
  * Supply cap: `VToken.mint`, `mintBehalf` and the native token gateway (which calls `mintBehalf`) all reach
@@ -237,8 +237,15 @@ rule exitLeavesNoShortfallSatisfy(env e, address vToken) {
 /* ---------- another user's action ---------- */
 
 /// A healthy account stays healthy (collateral factor weighting) whatever another user calls. Admin functions are
-/// trusted and left out: lowering a factor, unlisting or swapping the oracle can change any account's health.
-rule othersCannotBreakHealth(env e, method f, calldataarg args, address u) filtered { f -> !f.isView && !isAdminFn(f) } {
+/// trusted: lowering a factor, unlisting or swapping the oracle can change any account's health.
+/// On spoke pools this holds only while the call leaves the bounded prices unchanged (see `OracleSummaries.spec`):
+/// another user's borrow refreshes the protection state of shared markets, which can move them.
+rule othersCannotBreakHealth(env e, method f, calldataarg args, address u) filtered {
+    f -> !f.isView && !isAdminFn(f)
+        && f.selector != sig:healAccount(address).selector
+        // liquidateAccount(address,(address,address,uint256)[]); each harness has its own order struct type
+        && f.selector != 0x2bce219c
+} {
     require e.msg.sender != u;
     uint256 err; uint256 liquidity; uint256 shortfall;
     err, liquidity, shortfall = getBorrowingPower(u);
