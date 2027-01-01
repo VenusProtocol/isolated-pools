@@ -10,6 +10,8 @@ import { convertToUnit } from "../../helpers/utils";
 import {
   AccessControlManager,
   Comptroller,
+  MockCallbackToken,
+  MockCallbackToken__factory,
   MockPriceOracle__factory,
   MockToken,
   MockToken__factory,
@@ -481,6 +483,82 @@ for (const isTimeBased of [false, true]) {
           ),
         ).to.be.revertedWith("this RewardsDistributor is already locked");
       }
+    });
+
+    describe("claimRewardToken payout", () => {
+      // 1001 blocks or seconds at a contributor speed of 0.5
+      const ACCRUED = parseUnits("500.5", 18);
+      const FUNDING = parseUnits("10000", 18);
+
+      let holder: SignerWithAddress;
+      let rewardToken: MockCallbackToken;
+      let distributor: RewardsDistributor;
+
+      beforeEach(async () => {
+        [, holder] = await ethers.getSigners();
+
+        const MockCallbackToken = await ethers.getContractFactory<MockCallbackToken__factory>("MockCallbackToken");
+        rewardToken = await MockCallbackToken.deploy("Callback Token", "CBT", 18);
+        await rewardToken.faucet(FUNDING);
+
+        const RewardsDistributor = await ethers.getContractFactory("RewardsDistributor");
+        distributor = (await upgrades.deployProxy(
+          RewardsDistributor,
+          [comptrollerProxy.address, rewardToken.address, maxLoopsLimit, fakeAccessControlManager.address],
+          { constructorArgs: [isTimeBased, blocksPerYear], unsafeAllow: ["internal-function-storage"] },
+        )) as RewardsDistributor;
+
+        await distributor.setContributorRewardTokenSpeed(holder.address, parseUnits("0.5", 18));
+        await mine(1000);
+        await distributor.updateContributorRewards(holder.address);
+        expect(await distributor.rewardTokenAccrued(holder.address)).to.equal(ACCRUED);
+      });
+
+      it("pays accrued rewards once when the reward token re-enters the claim", async () => {
+        await rewardToken.transfer(distributor.address, FUNDING);
+        await rewardToken.setCallback(
+          distributor.address,
+          distributor.interface.encodeFunctionData("claimRewardToken(address,address[])", [holder.address, []]),
+        );
+
+        await distributor["claimRewardToken(address,address[])"](holder.address, []);
+
+        // The token clears its target when the callback fires, so this proves the claim was re-entered.
+        expect(await rewardToken.callbackTarget()).to.equal(ethers.constants.AddressZero);
+        expect(await rewardToken.balanceOf(holder.address)).to.equal(ACCRUED);
+        expect(await rewardToken.balanceOf(distributor.address)).to.equal(FUNDING.sub(ACCRUED));
+        expect(await distributor.rewardTokenAccrued(holder.address)).to.equal(0);
+      });
+
+      it("keeps rewards credited to the holder during the transfer callback", async () => {
+        await rewardToken.transfer(distributor.address, FUNDING);
+        await rewardToken.setCallback(
+          distributor.address,
+          distributor.interface.encodeFunctionData("updateContributorRewards", [holder.address]),
+        );
+        await mine(1000);
+
+        await distributor["claimRewardToken(address,address[])"](holder.address, []);
+
+        expect(await rewardToken.balanceOf(holder.address)).to.equal(ACCRUED);
+        // 1003 blocks or seconds since the last contributor update, at a speed of 0.5
+        expect(await distributor.rewardTokenAccrued(holder.address)).to.equal(parseUnits("501.5", 18));
+      });
+
+      it("keeps accrued rewards claimable when the distributor cannot cover them", async () => {
+        await rewardToken.transfer(distributor.address, ACCRUED.sub(1));
+
+        await distributor["claimRewardToken(address,address[])"](holder.address, []);
+
+        expect(await rewardToken.balanceOf(holder.address)).to.equal(0);
+        expect(await distributor.rewardTokenAccrued(holder.address)).to.equal(ACCRUED);
+
+        await rewardToken.transfer(distributor.address, 1);
+        await distributor["claimRewardToken(address,address[])"](holder.address, []);
+
+        expect(await rewardToken.balanceOf(holder.address)).to.equal(ACCRUED);
+        expect(await distributor.rewardTokenAccrued(holder.address)).to.equal(0);
+      });
     });
   });
 }
