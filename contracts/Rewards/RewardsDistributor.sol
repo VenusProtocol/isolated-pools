@@ -347,7 +347,12 @@ contract RewardsDistributor is
             _updateRewardTokenSupplyIndex(address(vToken));
             _distributeSupplierRewardToken(address(vToken), holder);
         }
-        rewardTokenAccrued[holder] = _grantRewardToken(holder, rewardTokenAccrued[holder]);
+
+        // Zero the accrued amount before the transfer, so a reward token that calls back cannot claim it twice.
+        // The unpaid remainder is added rather than assigned, to keep any rewards credited during that callback.
+        uint256 accrued = rewardTokenAccrued[holder];
+        rewardTokenAccrued[holder] = 0;
+        rewardTokenAccrued[holder] += _grantRewardToken(holder, accrued);
     }
 
     /**
